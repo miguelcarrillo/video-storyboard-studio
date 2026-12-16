@@ -1,4 +1,5 @@
 import argparse
+import base64
 import html
 import json
 import math
@@ -26,6 +27,54 @@ ALLOWED_CATEGORIES = {
     "Reference/Bibliography",
     "Diagram",
 }
+
+SUPPORTED_LANGUAGES = ("en", "es")
+
+LANGUAGE_PROMPTS = {
+    "en": (
+        "OUTPUT LANGUAGE (English): Write every human-readable text field in English "
+        "(video_title, overall_summary, each moment's title, speech_summary, sub_points, "
+        "transcript_excerpt, selection_rationale, and trajectory entries), translating and "
+        "paraphrasing source content when it is in another language. Keep JSON keys and the "
+        "allowed category values exactly as specified in English.\n"
+    ),
+    "es": (
+        "OUTPUT LANGUAGE (Spanish / Español): Write every human-readable text field in Spanish "
+        "(video_title, overall_summary, each moment's title, speech_summary, sub_points, "
+        "transcript_excerpt, selection_rationale, and trajectory entries), translating and "
+        "paraphrasing source content when it is in another language. Preserve technical terms, "
+        "code identifiers, and product names where natural. Keep JSON keys and the allowed "
+        "category values exactly as specified in English.\n"
+    ),
+}
+
+UI_TEXT = {
+    "en": {
+        "print": "Print / Save PDF",
+        "hide_images": "Hide images",
+        "show_images": "Show images",
+        "no_frame": "No distinct frame selected",
+        "categories": {category: category for category in ALLOWED_CATEGORIES},
+    },
+    "es": {
+        "print": "Imprimir / Guardar PDF",
+        "hide_images": "Ocultar imágenes",
+        "show_images": "Mostrar imágenes",
+        "no_frame": "No se seleccionó una imagen distinta",
+        "categories": {
+            "Concept": "Concepto",
+            "Definition": "Definición",
+            "Process/Workflow": "Proceso/Flujo de trabajo",
+            "Instructions": "Instrucciones",
+            "Pitfall": "Error común",
+            "Comparison": "Comparación",
+            "Reference/Bibliography": "Referencia/Bibliografía",
+            "Diagram": "Diagrama",
+        },
+    },
+}
+
+BRAND_FONT_PATH = Path(__file__).resolve().parent / "system-design" / "fonts" / "jetbrains-mono-100-800.woff2"
 
 
 def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -249,6 +298,7 @@ def build_agent_prompt(
     frames: list[dict],
     window_info: dict | None = None,
     repair_error: str | None = None,
+    output_language: str = "en",
 ) -> str:
     payload = {
         "video_file": video_name,
@@ -260,6 +310,9 @@ def build_agent_prompt(
     }
     if window_info:
         payload["time_window"] = window_info
+
+    language = output_language if output_language in SUPPORTED_LANGUAGES else "en"
+    language_rule = f"\n{LANGUAGE_PROMPTS[language]}\n"
 
     window_rule = ""
     if window_info:
@@ -276,7 +329,7 @@ def build_agent_prompt(
             "Return ONLY a single valid JSON object matching the required keys and valid frame_file names.\n"
         )
     return (
-        f"{base_instructions}\n{window_rule}{repair_block}\n"
+        f"{base_instructions}\n{language_rule}{window_rule}{repair_block}\n"
         "Respond with ONLY valid JSON (no markdown fences, no extra commentary).\n\n"
         f"INPUT DATA:\n{json.dumps(payload, ensure_ascii=False, indent=2)}"
     )
@@ -566,15 +619,35 @@ def render_trajectory_md(title: str, traj: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def render_storyboard_html(storyboard: dict[str, Any], frames_rel_prefix: str) -> str:
+def _brand_font_face_css() -> str:
+    try:
+        encoded = base64.b64encode(BRAND_FONT_PATH.read_bytes()).decode("ascii")
+    except OSError:
+        return ""
+    return (
+        "@font-face {\n"
+        '      font-family: "JetBrains Mono";\n'
+        f'      src: url("data:font/woff2;base64,{encoded}") format("woff2");\n'
+        "      font-weight: 100 800;\n"
+        "      font-style: normal;\n"
+        "      font-display: swap;\n"
+        "    }"
+    )
+
+
+def render_storyboard_html(storyboard: dict[str, Any], frames_rel_prefix: str, output_language: str = "en") -> str:
+    lang = output_language if output_language in SUPPORTED_LANGUAGES else "en"
+    ui = UI_TEXT[lang]
+    category_labels = ui["categories"]
+
     title = html.escape(storyboard["video_title"])
-    summary = html.escape(storyboard["overall_summary"])
     total = len(storyboard["moments"])
     cards: list[str] = []
 
     for idx, m in enumerate(storyboard["moments"], start=1):
         ts = html.escape(m["timestamp"])
-        cat = html.escape(m["category"])
+        category_raw = str(m.get("category") or "Concept")
+        cat = html.escape(category_labels.get(category_raw, category_raw))
         m_title = html.escape(m["title"])
         speech_text = str(m.get("speech_summary") or "")
         speech = html.escape(speech_text)
@@ -597,81 +670,278 @@ def render_storyboard_html(storyboard: dict[str, Any], frames_rel_prefix: str) -
                 frame_file = frame_file[len("frames/"):]
             src = html.escape(f"{prefix}/{frame_file}")
             visual = (
-                f'<a href="{src}" target="_blank" rel="noopener"><img src="{src}" alt="{m_title}" loading="lazy" /></a>'
-                f'<div class="cap">{ts} • {html.escape(frame_file)}</div>'
+                f'<a class="frame-link" href="{src}" target="_blank" rel="noopener">'
+                f'<img src="{src}" alt="{m_title}" loading="lazy" /></a>'
+                f'<div class="cap">{html.escape(frame_file)}</div>'
             )
         else:
-            visual = '<div class="empty">No distinct frame selected</div>'
+            visual = f'<div class="empty">{html.escape(ui["no_frame"])}</div>'
 
         cards.append(f"""
         <article class="card">
           <div class="text-col" contenteditable="true">
+            <h2 class="card-title">{m_title}</h2>
             <div class="meta">
               <span class="badge">{cat}</span>
               <span class="ts">{ts}</span>
               <span class="idx">#{idx} / {total}</span>
             </div>
-            <h2>{m_title}</h2>
             {summary_block}
           </div>
           <div class="media-col">{visual}</div>
         </article>
         """)
 
+    font_face_css = _brand_font_face_css()
+    print_label = html.escape(ui["print"])
+    hide_label = html.escape(ui["hide_images"])
+    show_label = html.escape(ui["show_images"])
+
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="{lang}">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>{title}</title>
   <style>
+    {font_face_css}
+    /* System Design tokens — source: system-design/DESIGN.md + system-design/brand.json */
     :root {{
-      --bg: #0f1115;
-      --surface: #171a21;
-      --border: #282d37;
-      --text: #e6e9ef;
-      --muted: #9aa3b2;
-      --accent: #6aa6ff;
+      --brand-color-primary: #62d26f;
+      --brand-color-primary-bg: #f0fff0;
+      --brand-color-primary-border: #e9f7e9;
+      --brand-color-primary-border-hover: #b9ebbc;
+      --brand-color-primary-hover: #8cde93;
+      --brand-color-primary-text: #1e5e2c;
+      --brand-color-link: #e8834d;
+      --brand-color-text: #1f1f1f;
+      --brand-color-text-secondary: #595959;
+      --brand-color-text-tertiary: #8c8c8c;
+      --brand-color-border: #d9d9d9;
+      --brand-color-border-strong: #dbdbdb;
+      --brand-color-surface: #f5f5f5;
+      --brand-color-bg-container: #ffffff;
+      --brand-font-family: 'JetBrains Mono', system-ui, -apple-system, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+      --brand-font-size: 14px;
+      --brand-font-size-sm: 12px;
+      --brand-font-size-heading-1: 38px;
+      --brand-font-size-heading-3: 26px;
+      --brand-font-size-heading-5: 18px;
+      --brand-line-height: 1.5714285714285714;
+      --brand-line-height-heading: 1.25;
+      --brand-font-weight-strong: 600;
+      --brand-size-xs: 8px;
+      --brand-size-sm: 12px;
+      --brand-size: 16px;
+      --brand-size-md: 20px;
+      --brand-size-lg: 24px;
+      --brand-size-xl: 32px;
+      --brand-border-radius: 8px;
+      --brand-line-width: 1px;
+      --brand-control-height: 32px;
+      --brand-control-height-sm: 24px;
+      --brand-motion-duration-mid: 0.2s;
+      --brand-motion-ease-in-out: cubic-bezier(0.645, 0.045, 0.355, 1);
     }}
     * {{ box-sizing: border-box; }}
-    body {{ margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: var(--bg); color: var(--text); }}
-    header, main {{ max-width: 1240px; margin: 0 auto; padding: 24px 20px; }}
-    header {{ border-bottom: 1px solid var(--border); }}
-    h1 {{ margin: 0 0 8px; font-size: 1.5rem; }}
-    .lead {{ margin: 0 0 12px; color: var(--muted); line-height: 1.5; }}
-    main {{ display: flex; flex-direction: column; gap: 16px; }}
-    .card {{ display: grid; grid-template-columns: 1fr 1.15fr; gap: 22px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 18px; align-items: start; }}
-    .meta {{ display: flex; align-items: center; gap: 10px; font-size: 0.78rem; color: var(--muted); margin-bottom: 8px; }}
-    .badge {{ background: rgba(106, 166, 255, 0.14); color: var(--accent); padding: 2px 8px; border-radius: 999px; font-weight: 600; }}
-    .ts {{ font-variant-numeric: tabular-nums; }}
-    .idx {{ margin-left: auto; }}
-    h2 {{ margin: 0 0 10px; font-size: 1.15rem; line-height: 1.35; }}
-    .summary {{ margin: 0; line-height: 1.55; color: var(--text); }}
-    .sub-points {{ margin: 0; padding-left: 1.2em; line-height: 1.55; color: var(--text); }}
-    .summary + .sub-points {{ margin-top: 10px; }}
-    .sub-points li {{ margin: 0 0 4px; }}
+    html {{ background: var(--brand-color-bg-container); }}
+    body {{
+      margin: 0;
+      font-family: var(--brand-font-family);
+      font-size: var(--brand-font-size);
+      line-height: var(--brand-line-height);
+      background: var(--brand-color-bg-container);
+      color: var(--brand-color-text);
+      -webkit-font-smoothing: antialiased;
+    }}
+    header, main {{ max-width: 1240px; margin: 0 auto; padding: var(--brand-size-xl) var(--brand-size-lg); }}
+    header {{
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: var(--brand-size-lg);
+      border-bottom: var(--brand-line-width) solid var(--brand-color-border-strong);
+      padding-bottom: var(--brand-size-lg);
+    }}
+    header h1 {{
+      margin: 0;
+      max-width: 880px;
+      font-size: var(--brand-font-size-heading-3);
+      line-height: var(--brand-line-height-heading);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }}
+    .toolbar {{ display: flex; flex-wrap: wrap; gap: var(--brand-size-xs); flex-shrink: 0; }}
+    main {{
+      display: flex;
+      flex-direction: column;
+      gap: var(--brand-size);
+      padding-top: var(--brand-size-lg);
+      padding-bottom: var(--brand-size-xl);
+    }}
+    .card {{
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr);
+      gap: var(--brand-size-lg);
+      align-items: start;
+      padding: var(--brand-size-lg);
+      background: var(--brand-color-surface);
+      border: var(--brand-line-width) solid var(--brand-color-border-strong);
+      border-radius: var(--brand-border-radius);
+    }}
+    .text-col {{ min-width: 0; }}
+    .card-title {{
+      margin: 0 0 var(--brand-size-xs);
+      font-size: var(--brand-font-size-heading-5);
+      line-height: var(--brand-line-height-heading);
+      font-weight: 700;
+      color: var(--brand-color-text);
+    }}
+    .meta {{
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: var(--brand-size-sm);
+      margin: 0 0 var(--brand-size);
+      font-size: var(--brand-font-size-sm);
+      line-height: 1;
+      color: var(--brand-color-text-tertiary);
+    }}
+    .badge {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: var(--brand-control-height-sm);
+      padding: 0 var(--brand-size-xs);
+      border: var(--brand-line-width) solid var(--brand-color-border-strong);
+      border-radius: 999px;
+      background: var(--brand-color-bg-container);
+      color: var(--brand-color-text-secondary);
+      font-size: 11px;
+      font-weight: var(--brand-font-weight-strong);
+      letter-spacing: 0.02em;
+      white-space: nowrap;
+    }}
+    .badge::before {{
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--brand-color-primary);
+      flex-shrink: 0;
+    }}
+    .ts {{ font-variant-numeric: tabular-nums; color: var(--brand-color-text-secondary); }}
+    .idx {{ margin-left: auto; font-variant-numeric: tabular-nums; }}
+    .summary {{ margin: 0; color: var(--brand-color-text); }}
+    .sub-points {{ margin: 0; padding-left: 20px; color: var(--brand-color-text); }}
+    .summary + .sub-points {{ margin-top: var(--brand-size-sm); }}
+    .sub-points li {{ margin: 0 0 var(--brand-size-xs); padding-left: 2px; }}
+    .sub-points li::marker {{ color: var(--brand-color-link); }}
     .sub-points li:last-child {{ margin-bottom: 0; }}
-    img {{ width: 100%; height: auto; border-radius: 6px; display: block; }}
-    .cap, .empty {{ margin-top: 6px; font-size: 0.78rem; color: var(--muted); }}
-    .empty {{ padding: 36px 16px; text-align: center; border: 1px dashed var(--border); border-radius: 6px; }}
-    button {{ padding: 6px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; }}
-    @media (max-width: 860px) {{ .card {{ grid-template-columns: 1fr; }} }}
+    .media-col {{ min-width: 0; }}
+    .frame-link {{ display: block; }}
+    .media-col img {{
+      display: block;
+      width: 100%;
+      height: auto;
+      border: var(--brand-line-width) solid var(--brand-color-border-strong);
+      border-radius: var(--brand-border-radius);
+      background: var(--brand-color-bg-container);
+    }}
+    .cap, .empty {{
+      margin-top: var(--brand-size-xs);
+      font-size: var(--brand-font-size-sm);
+      color: var(--brand-color-text-tertiary);
+    }}
+    .cap {{ overflow-wrap: anywhere; }}
+    .empty {{
+      padding: 36px var(--brand-size);
+      text-align: center;
+      color: var(--brand-color-text-secondary);
+      border: var(--brand-line-width) dashed var(--brand-color-border-strong);
+      border-radius: var(--brand-border-radius);
+    }}
+    button {{
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: var(--brand-control-height);
+      padding: 0 var(--brand-size-sm);
+      font-family: inherit;
+      font-size: var(--brand-font-size-sm);
+      font-weight: var(--brand-font-weight-strong);
+      line-height: 1;
+      white-space: nowrap;
+      color: var(--brand-color-text);
+      background: var(--brand-color-bg-container);
+      border: var(--brand-line-width) solid var(--brand-color-border-strong);
+      border-radius: var(--brand-border-radius);
+      cursor: pointer;
+      transition:
+        background var(--brand-motion-duration-mid) var(--brand-motion-ease-in-out),
+        border-color var(--brand-motion-duration-mid) var(--brand-motion-ease-in-out),
+        color var(--brand-motion-duration-mid) var(--brand-motion-ease-in-out);
+    }}
+    button:hover {{ background: var(--brand-color-surface); }}
+    button:focus-visible {{ outline: 2px solid var(--brand-color-primary); outline-offset: 2px; }}
+    button.primary {{
+      background: var(--brand-color-primary);
+      border-color: var(--brand-color-primary);
+      color: #000000;
+    }}
+    button.primary:hover {{ background: var(--brand-color-primary-hover); border-color: var(--brand-color-primary-hover); }}
+    #toggle-media[aria-pressed="true"] {{
+      background: var(--brand-color-primary-bg);
+      border-color: var(--brand-color-primary-border-hover);
+      color: var(--brand-color-primary-text);
+    }}
+    body.hide-media .card {{ grid-template-columns: minmax(0, 1fr); }}
+    body.hide-media .text-col {{ max-width: 920px; }}
+    body.hide-media .media-col {{ display: none; }}
+    @media (max-width: 860px) {{
+      header {{ flex-direction: column; align-items: stretch; }}
+      .card {{ grid-template-columns: minmax(0, 1fr); }}
+      .toolbar {{ justify-content: flex-start; }}
+    }}
     @media print {{
-      body {{ background: #fff; color: #000; }}
-      header {{ border-color: #ccc; }}
-      button {{ display: none; }}
-      .card {{ background: #fff; border-color: #ccc; break-inside: avoid; }}
-      .lead, .summary, .sub-points, .meta, .cap, .empty, .ts {{ color: #000; }}
-      .badge {{ background: #eee; color: #000; }}
+      body {{ background: #ffffff; color: #000000; }}
+      header, main {{ max-width: none; padding: 0; }}
+      header {{ border-bottom: var(--brand-line-width) solid var(--brand-color-border-strong); padding-bottom: var(--brand-size-sm); margin-bottom: var(--brand-size); }}
+      .toolbar, button {{ display: none !important; }}
+      .card {{
+        background: #ffffff;
+        border: var(--brand-line-width) solid var(--brand-color-border-strong);
+        break-inside: avoid;
+        page-break-inside: avoid;
+      }}
+      .card-title, .summary, .sub-points, .meta, .cap, .empty, .ts, .idx {{ color: #000000; }}
+      .badge {{ background: #ffffff; color: #000000; border-color: var(--brand-color-border-strong); }}
+      body.hide-media .media-col {{ display: none; }}
     }}
   </style>
 </head>
 <body>
   <header>
     <h1>{title}</h1>
-    <p class="lead" contenteditable="true">{summary}</p>
-    <button onclick="window.print()">Print / Save PDF</button>
+    <div class="toolbar">
+      <button id="toggle-media" type="button" aria-pressed="false" data-hide-label="{hide_label}" data-show-label="{show_label}">{hide_label}</button>
+      <button type="button" class="primary" onclick="window.print()">{print_label}</button>
+    </div>
   </header>
   <main>{''.join(cards)}</main>
+  <script>
+    (function () {{
+      var btn = document.getElementById("toggle-media");
+      if (!btn) return;
+      var hideLabel = btn.getAttribute("data-hide-label") || "Hide images";
+      var showLabel = btn.getAttribute("data-show-label") || "Show images";
+      btn.addEventListener("click", function () {{
+        var hidden = document.body.classList.toggle("hide-media");
+        btn.setAttribute("aria-pressed", hidden ? "true" : "false");
+        btn.textContent = hidden ? showLabel : hideLabel;
+      }});
+    }})();
+  </script>
 </body>
 </html>
 """
@@ -690,6 +960,7 @@ def run_single_shot(
     model: str | None,
     attach: str | None,
     max_retries: int,
+    output_language: str = "en",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     last_err: str | None = None
     for attempt in range(max_retries + 1):
@@ -702,6 +973,7 @@ def run_single_shot(
             frames=frames,
             window_info=None,
             repair_error=last_err,
+            output_language=output_language,
         )
         print(f"[{stem}] Single-shot OpenCode (attempt {attempt + 1}/{max_retries + 1})...")
         try:
@@ -738,6 +1010,7 @@ def run_chunked(
     model: str | None,
     attach: str | None,
     max_retries: int,
+    output_language: str = "en",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     duration = estimate_duration(transcript, frames)
     windows = build_time_windows(duration, chunk_sec=chunk_sec, overlap_sec=overlap_sec)
@@ -793,6 +1066,7 @@ def run_chunked(
                 frames=win_frames,
                 window_info=win_info,
                 repair_error=last_err,
+                output_language=output_language,
             )
             print(f"[{stem}] {label} ({win_info['window_label']}) attempt {attempt + 1}/{max_retries + 1}...")
             try:
@@ -846,6 +1120,7 @@ def process_video(
     chunk_sec: float = 600.0,
     overlap_sec: float = 20.0,
     max_retries: int = 2,
+    output_language: str = "en",
 ) -> None:
     stem = video_path.stem
     v_dir = work_root / stem
@@ -889,6 +1164,7 @@ def process_video(
             model=model,
             attach=attach,
             max_retries=max_retries,
+            output_language=output_language,
         )
     else:
         try:
@@ -905,6 +1181,7 @@ def process_video(
                 model=model,
                 attach=attach,
                 max_retries=max_retries,
+                output_language=output_language,
             )
         except FileNotFoundError:
             raise
@@ -927,6 +1204,7 @@ def process_video(
                 model=model,
                 attach=attach,
                 max_retries=max_retries,
+                output_language=output_language,
             )
 
     (v_dir / "storyboard.json").write_text(json.dumps(storyboard, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -939,8 +1217,11 @@ def process_video(
     except ValueError:
         # Different drives on Windows: fall back to an absolute file URI.
         frames_rel_prefix = frames_dir.resolve().as_uri()
-    out_html.write_text(render_storyboard_html(storyboard, frames_rel_prefix=frames_rel_prefix), encoding="utf-8")
-    print(f"[{stem}] Done -> {out_html} ({len(storyboard['moments'])} moments)")
+    out_html.write_text(
+        render_storyboard_html(storyboard, frames_rel_prefix=frames_rel_prefix, output_language=output_language),
+        encoding="utf-8",
+    )
+    print(f"[{stem}] Done -> {out_html} ({len(storyboard['moments'])} moments) [{output_language}]")
 
 
 def main() -> None:
@@ -959,6 +1240,13 @@ def main() -> None:
     parser.add_argument("--chunk-threshold-seconds", type=float, default=900.0, help="Auto-chunk videos at or above this duration.")
     parser.add_argument("--chunk-seconds", type=float, default=600.0, help="Window length in seconds when chunking.")
     parser.add_argument("--chunk-overlap-seconds", type=float, default=20.0, help="Overlap in seconds between adjacent windows.")
+    parser.add_argument(
+        "--output-language", "--language",
+        dest="output_language",
+        default="en",
+        choices=list(SUPPORTED_LANGUAGES),
+        help="Language for generated storyboard text and HTML labels (en = English, es = Spanish).",
+    )
     parser.add_argument("--model", default=None)
     parser.add_argument("--attach", "--server", dest="attach", default=None, help="Optional running OpenCode server URL (passed as --server).")
     parser.add_argument("--skip-prep", action="store_true", help="Reuse existing transcript.json and candidate_frames.json")
@@ -1022,6 +1310,7 @@ def main() -> None:
             chunk_threshold_sec=args.chunk_threshold_seconds,
             chunk_sec=args.chunk_seconds,
             overlap_sec=args.chunk_overlap_seconds,
+            output_language=args.output_language,
         )
 
 

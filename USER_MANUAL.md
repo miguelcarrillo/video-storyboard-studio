@@ -151,7 +151,7 @@ python build_storyboard.py `
   --skip-prep `
   --attach http://127.0.0.1:4096
 ```
-*(Note: To re-run chunked analysis from scratch after editing `agent_final.md`, delete `work\<stem>\chunks\*.json` first so stale cached chunk outputs are regenerated.)*
+*(Note: To re-run chunked analysis from scratch after editing `agent_final.md` or changing `--output-language`, delete `work\<stem>\chunks\*.json` first so stale cached chunk outputs are regenerated.)*
 
 ---
 
@@ -183,6 +183,7 @@ python grade_helper.py --video-stem "GraphQL Explained in 100 Seconds" --run 2
 | `--chunk-threshold-seconds` | `900.0` | Duration threshold (`15 min`) triggering `auto` chunking |
 | `--chunk-seconds` | `600.0` | Window size (`10 min`) per chunk |
 | `--chunk-overlap-seconds` | `20.0` | Overlap between consecutive windows to catch boundary concepts |
+| `--output-language` | `en` | Output language for storyboard text and HTML labels: `en` (English) or `es` (Spanish); alias `--language` |
 | `--model` | `None` | Optional OpenCode model override |
 | `--attach` | `None` | URL of running `opencode serve` instance (e.g., `http://127.0.0.1:4096`) |
 | `--skip-prep` | `False` | Reuse existing `transcript.json` and `candidate_frames.json` |
