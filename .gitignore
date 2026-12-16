@@ -1,0 +1,20 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Generated artifacts and local media (large files / personal content)
+work/
+output/
+videos/
+videos_*/
+raw_sources/
+excluded/
+inbox/
+processed/
+
+# Local tooling / secrets
+sessions.md
+.env
+*.log

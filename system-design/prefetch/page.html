@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>System Design — an interactive course</title>
+    <meta name="description" content="An interactive system design course: each idea is an animated diagram you step through — load balancing, caching, sharding, consensus, queues and whole-system designs, from one server to millions of users." />
+    <meta name="author" content="Dilum Sanjaya" />
+    <link rel="canonical" href="https://designed-to-scale.vercel.app/" />
+
+    <!-- the icon and the browser's toolbar colour (switched with the theme in src/main.js);
+         the favicon is public/favicon.svg, inlined here by vite.config.js -->
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 10.6V15.4M8.2 19.4V15.4H23.8V18.6' fill='none' stroke='%231d1b18' stroke-width='2' stroke-linejoin='round' stroke-linecap='round'/%3E%3Crect x='9' y='2.4' width='14' height='8.6' rx='2.6' fill='%23fcd4ad' stroke='%231d1b18' stroke-width='2'/%3E%3Crect x='2' y='19.4' width='12.4' height='9' rx='2.6' fill='%23a9c5e8' stroke='%231d1b18' stroke-width='2'/%3E%3Cpath d='M18 20.4V27.2A5.8 2.2 0 0 0 29.6 27.2V20.4Z' fill='%23cbbae6'/%3E%3Cellipse cx='23.8' cy='20.4' rx='5.8' ry='2.2' fill='%23ece4f6'/%3E%3Cpath d='M18 20.4V27.2A5.8 2.2 0 0 0 29.6 27.2V20.4' fill='none' stroke='%231d1b18' stroke-width='2' stroke-linejoin='round'/%3E%3Cellipse cx='23.8' cy='20.4' rx='5.8' ry='2.2' fill='none' stroke='%231d1b18' stroke-width='2'/%3E%3C/svg%3E" />
+    <meta name="theme-color" content="#f4ebe0" />
+
+    <!-- link previews: Open Graph (Facebook, LinkedIn, Slack, Discord, iMessage…) and X -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="System Design" />
+    <meta property="og:title" content="System Design — an interactive course" />
+    <meta property="og:description" content="An interactive system design course: each idea is an animated diagram you step through — load balancing, caching, sharding, consensus, queues and whole-system designs, from one server to millions of users." />
+    <meta property="og:url" content="https://designed-to-scale.vercel.app/" />
+    <meta property="og:image" content="https://designed-to-scale.vercel.app/og.jpg" />
+    <meta property="og:image:type" content="image/jpeg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="System Design: an isometric diagram of users, a load balancer and three servers." />
+    <meta property="og:locale" content="en_US" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:creator" content="@DilumSanjaya" />
+    <meta name="twitter:title" content="System Design — an interactive course" />
+    <meta name="twitter:description" content="An interactive system design course: each idea is an animated diagram you step through — load balancing, caching, sharding, consensus, queues and whole-system designs, from one server to millions of users." />
+    <meta name="twitter:image" content="https://designed-to-scale.vercel.app/og.jpg" />
+    <meta name="twitter:image:alt" content="System Design: an isometric diagram of users, a load balancer and three servers." />
+
+    <script type="text/od-defused-script" type="application/ld+json">{"@context":"https://schema.org","@type":"Course","name":"System Design","description":"An interactive system design course: each idea is an animated diagram you step through — load balancing, caching, sharding, consensus, queues and whole-system designs, from one server to millions of users.","url":"https://designed-to-scale.vercel.app/","image":"https://designed-to-scale.vercel.app/og.jpg","inLanguage":"en","isAccessibleForFree":true,"educationalLevel":"Beginner to advanced","author":{"@type":"Person","name":"Dilum Sanjaya","url":"https://x.com/DilumSanjaya"},"provider":{"@type":"Person","name":"Dilum Sanjaya","url":"https://x.com/DilumSanjaya"}}</script>
+    <script type="text/od-defused-script">
+      // apply a saved dark theme before the first paint, so the page never flashes light
+      try {
+        if (JSON.parse(localStorage.getItem('sdt:theme')) === 'dark') document.documentElement.dataset.theme = 'dark';
+      } catch (e) {}
+      // The language: ?lang= in the link, else the one the reader picked, else the first of the
+      // browser's languages the course speaks (es-MX → es, zh-TW → zh-Hant), else English.
+      // A language found this way isn't stored, so a later choice from the menu still wins.
+      // src/main.js (pickLang) reads the answer from data-start-lang.
+      try {
+        var LANGS = ["en","ar","de","el","es","fa","fr","he","hi","id","it","ja","ko","nl","pl","pt","ru","tr","uk","vi","zh-Hans","zh-Hant"];
+        var fromBrowser = function () {
+          var prefs = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || 'en'];
+          for (var i = 0; i < prefs.length; i++) {
+            var tag = String(prefs[i]).toLowerCase().replace(/_/g, '-');
+            var base = tag.split('-')[0];
+            var id =
+              base === 'zh' ? (/-(hant|tw|hk|mo)(-|$)/.test(tag) ? 'zh-Hant' : 'zh-Hans')
+              : base === 'yue' ? 'zh-Hant'
+              : base === 'iw' ? 'he' // old codes some systems still send
+              : base === 'in' ? 'id'
+              : base;
+            if (LANGS.indexOf(id) >= 0) return id;
+          }
+          return 'en';
+        };
+        var stored = null;
+        try {
+          stored = JSON.parse(localStorage.getItem('sdt:lang'));
+        } catch (e) {}
+        var lang = new URLSearchParams(location.search).get('lang') || stored || fromBrowser();
+        document.documentElement.dataset.startLang = lang;
+        // another language loads its words first: keep the page hidden until then (see boot() in src/main.js)
+        if (lang !== 'en') {
+          document.documentElement.dataset.langPending = '1';
+          if (lang === 'ar' || lang === 'fa' || lang === 'he') document.documentElement.dir = 'rtl';
+        }
+      } catch (e) {}
+      // pick the layout before the first paint too (same rule as fitWindow in src/main.js)
+      var w = innerWidth, h = innerHeight;
+      document.documentElement.dataset.layout = w >= 1200 && h >= 560 ? 'desktop' : w >= 960 && h >= 600 ? 'tablet' : 'stack';
+    </script>
+    <script type="text/od-defused-script" type="module" crossorigin src="/assets/index-CYJ8TvT2.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-0cmmf6ek.css">
+  </head>
+  <body>
+    <div id="app"></div>
+    <noscript>
+      <div style="max-width: 560px; margin: 15vh auto; padding: 0 24px; font: 15px/1.5 ui-monospace, Menlo, monospace; color: #1d1b18">
+        <h1 style="font-size: 24px">System Design</h1>
+        <p>An interactive system design course: each idea is an animated diagram you step through. It needs JavaScript to run — please turn it on and reload.</p>
+      </div>
+    </noscript>
+  </body>
+</html>
