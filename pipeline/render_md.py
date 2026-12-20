@@ -102,6 +102,97 @@ def render_image_markdown(
     return render_frontmatter(frontmatter_fields) + body
 
 
+CATEGORY_ORDER = [
+    "Concept",
+    "Definition",
+    "Process/Workflow",
+    "Instructions",
+    "Comparison",
+    "Pitfall",
+    "Reference/Bibliography",
+    "Diagram",
+]
+
+CATEGORY_LABELS = {
+    "en": {category: category for category in CATEGORY_ORDER},
+    "es": {
+        "Concept": "Concepto",
+        "Definition": "Definición",
+        "Process/Workflow": "Proceso/Flujo de trabajo",
+        "Instructions": "Instrucciones",
+        "Comparison": "Comparación",
+        "Pitfall": "Error común",
+        "Reference/Bibliography": "Referencia/Bibliografía",
+        "Diagram": "Diagrama",
+    },
+}
+
+SOURCES_LABEL = {"en": "Sources", "es": "Fuentes"}
+
+
+def render_bundle_markdown(
+    bundle: dict[str, Any],
+    *,
+    sources: list[str],
+    language: str = "en",
+    schema_version: int = 1,
+    generated_by: str = "video-storyboard-studio",
+) -> str:
+    """Render a merged topic bundle as Markdown with YAML frontmatter."""
+    lang = language if language in CATEGORY_LABELS else "en"
+    items = [item for item in (bundle.get("items") or []) if isinstance(item, dict)]
+    unique_sources = _unique(sources)
+    categories = [category for category in CATEGORY_ORDER if any(item.get("category") == category for item in items)]
+    extra_categories = _unique(
+        str(item.get("category") or "") for item in items if item.get("category") not in CATEGORY_ORDER
+    )
+    categories.extend(extra_categories)
+
+    tags: list[str] = [str(tag) for tag in (bundle.get("tags") or [])]
+    for item in items:
+        tags.extend(str(tag) for tag in (item.get("tags") or []))
+    tags = _unique(tags)
+
+    title = str(bundle.get("title") or "").strip() or "Topic Guide"
+    frontmatter_fields: dict[str, Any] = {
+        "title": title,
+        "sources": unique_sources,
+        "categories": categories,
+        "tags": tags,
+        "kind": "bundle",
+        "schema_version": schema_version,
+        "generated_by": generated_by,
+    }
+    lines: list[str] = [f"# {title}", ""]
+    overall_summary = str(bundle.get("overall_summary") or "").strip()
+    if overall_summary:
+        lines.extend([overall_summary, ""])
+
+    labels = CATEGORY_LABELS[lang]
+    sources_word = SOURCES_LABEL[lang]
+    for category in categories:
+        section_items = [item for item in items if item.get("category") == category]
+        if not section_items:
+            continue
+        lines.extend([f"## {labels.get(category, category)}", ""])
+        for item in section_items:
+            item_title = str(item.get("title") or "Untitled").strip()
+            lines.extend([f"### {item_title}", ""])
+            summary = str(item.get("summary") or "").strip()
+            if summary:
+                lines.extend([summary, ""])
+            sub_points = [str(point).strip() for point in (item.get("sub_points") or []) if str(point).strip()]
+            if sub_points:
+                lines.extend(f"- {point}" for point in sub_points)
+                lines.append("")
+            refs = [str(ref).strip() for ref in (item.get("source_refs") or []) if str(ref).strip()]
+            if refs:
+                lines.extend([f"*{sources_word}: {', '.join(refs)}*", ""])
+
+    body = "\n".join(lines).rstrip() + "\n"
+    return render_frontmatter(frontmatter_fields) + body
+
+
 def render_note_trajectory_md(title: str, traj: dict[str, Any]) -> str:
     lines = [
         f"# Trajectory Log — {title}",

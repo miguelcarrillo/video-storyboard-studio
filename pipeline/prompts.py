@@ -77,3 +77,50 @@ def build_image_agent_prompt(
         "Respond with ONLY valid JSON (no markdown fences, no extra commentary).\n\n"
         f"INPUT DATA:\n{json.dumps(payload, ensure_ascii=False, indent=2)}"
     )
+
+
+BUNDLE_FIELDS = (
+    "title, overall_summary, items[].title, items[].summary, items[].sub_points, "
+    "items[].tags, items[].selection_rationale, tags, and trajectory entries"
+)
+
+
+def build_bundle_agent_prompt(
+    base_instructions: str,
+    *,
+    bundle_name: str,
+    items: list[dict],
+    sources: list[str],
+    output_language: str = "en",
+    repair_error: str | None = None,
+) -> str:
+    language = output_language if output_language in SUPPORTED_LANGUAGES else "en"
+    language_rule = output_language_rule(language, BUNDLE_FIELDS)
+    payload_items = [
+        {
+            "source": item.get("source"),
+            "category": item.get("category"),
+            "title": item.get("title"),
+            "summary": item.get("summary"),
+            "sub_points": item.get("sub_points", []),
+            "tags": item.get("tags", []),
+        }
+        for item in items
+    ]
+    payload = {
+        "bundle_name": bundle_name,
+        "allowed_categories": sorted(ALLOWED_CATEGORIES),
+        "sources": sources,
+        "items": payload_items,
+    }
+    repair_block = ""
+    if repair_error:
+        repair_block = (
+            f"\nPREVIOUS ATTEMPT ERROR: {repair_error}\n"
+            "Return ONLY a single valid JSON object with valid source_refs from the provided sources.\n"
+        )
+    return (
+        f"{base_instructions}\n\n{language_rule}{repair_block}\n"
+        "Respond with ONLY valid JSON (no markdown fences, no extra commentary).\n\n"
+        f"INPUT DATA:\n{json.dumps(payload, ensure_ascii=False, indent=2)}"
+    )

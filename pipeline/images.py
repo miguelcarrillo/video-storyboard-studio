@@ -116,6 +116,18 @@ def image_slug(record: dict[str, Any]) -> str:
     return f"{stem[:60].lower()}-{digest}"
 
 
+def output_stem_for_source(source: str) -> str:
+    """Output/work stem for standalone images; nested relative sources get a flattened prefix."""
+    path = Path(str(source).replace("\\", "/"))
+    parts = [part for part in path.parts if part not in ("", ".")]
+    if not parts:
+        return "image"
+    stem = path.stem or parts[-1]
+    if len(parts) > 1:
+        return "__".join(parts[:-1] + [stem])
+    return stem
+
+
 def dedupe_image_records(
     records: list[dict[str, Any]],
     threshold: int,
@@ -458,7 +470,7 @@ def process_image_file(
     reporter = reporter or Reporter(emit=emit, jsonl=events_jsonl)
     started_at = datetime.now()
     source = str(record["source"])
-    stem = Path(source).stem
+    stem = output_stem_for_source(source)
     language = output_language if output_language in SUPPORTED_LANGUAGES else "en"
     work_root = Path(work_root)
     output_root = Path(output_root)
@@ -650,6 +662,7 @@ __all__ = [
     "is_image_file",
     "list_images",
     "make_image_record",
+    "output_stem_for_source",
     "prepare_image_copy",
     "process_image_file",
     "run_image_inputs",

@@ -19,6 +19,7 @@ from faster_whisper import WhisperModel
 from PIL import Image
 
 from pipeline import PIPELINE_VERSION
+from pipeline.bundle import run_bundle_job
 from pipeline.errors import PipelineCancelled, check_cancelled
 from pipeline.events import EventCallback, Reporter
 from pipeline.images import list_images, run_image_inputs
@@ -1423,7 +1424,10 @@ def main() -> None:
     parser.add_argument("--work-dir", type=Path, default=Path("work"))
     parser.add_argument("--output-dir", type=Path, default=Path("output"))
     parser.add_argument("--prompt-file", type=Path, default=Path("prompts/agent_final.md"), help="Prompt file for video storyboard extraction.")
-    parser.add_argument("--image-prompt-file", type=Path, default=Path("prompts/screenshot_final.md"), help="Prompt file for screenshot/image note extraction.")
+    parser.add_argument("--image-prompt-file", type=Path, default=Path("prompts/screenshot_final.md"), help="Prompt file for screenshot/image note extraction (pass 1 of bundles too).")
+    parser.add_argument("--bundle-prompt-file", type=Path, default=Path("prompts/bundle_final.md"), help="Prompt file for bundle pass-2 coherence/merge synthesis.")
+    parser.add_argument("--batch-mode", default="per-file", choices=["per-file", "bundle"], help="per-file: process every image individually (recursive). bundle: each immediate subfolder is one image bundle; loose top-level images/videos stay individual.")
+    parser.add_argument("--output-format", default="auto", choices=["auto", "md"], help="Output format: auto (video -> HTML, image/bundle -> Markdown) or md (image/bundle only in M2).")
     parser.add_argument("--whisper-model", default="base")
     parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     parser.add_argument("--sample-fps", type=float, default=1.0)
@@ -1462,24 +1466,47 @@ def main() -> None:
     if args.chunk_seconds <= args.chunk_overlap_seconds:
         parser.error("--chunk-seconds must be greater than --chunk-overlap-seconds")
 
-    if not args.inputs_dir.is_dir():
-        print(f"Missing inputs directory: {args.inputs_dir}", file=sys.stderr)
+    inputs_dir = args.inputs_dir
+    if not inputs_dir.is_dir():
+        print(f"Missing inputs directory: {inputs_dir}", file=sys.stderr)
         sys.exit(1)
 
     videos = (
-        sorted(p for p in args.inputs_dir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTS)
+        sorted(p for p in inputs_dir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTS)
         if args.input_type in ("auto", "video") else []
     )
-    images = list_images(args.inputs_dir) if args.input_type in ("auto", "image") else []
 
-    if not videos and not images:
-        if args.input_type == "video":
-            print(f"No videos found in {args.inputs_dir}")
-        elif args.input_type == "image":
-            print(f"No images found in {args.inputs_dir}")
+    bundle_dirs: list[Path] = []
+    if args.input_type in ("auto", "image"):
+        if args.batch_mode == "bundle":
+            loose_images = list_images(inputs_dir, recursive=False)
+            bundle_dirs = sorted(p for p in inputs_dir.iterdir() if p.is_dir() and not p.name.startswith("."))
         else:
-            print(f"No videos or images found in {args.inputs_dir}")
+            loose_images = list_images(inputs_dir, recursive=True)
+    else:
+        loose_images = []
+
+    bundle_targets: list[tuple[Path, bool]] = []
+    for bdir in bundle_dirs:
+        has_images = bool(list_images(bdir, recursive=True))
+        has_videos = any(p.is_file() and p.suffix.lower() in VIDEO_EXTS for p in bdir.rglob("*"))
+        if has_images:
+            bundle_targets.append((bdir, has_videos))
+        elif has_videos:
+            bundle_targets.append((bdir, True))  # unsupported-video-only warning target (skipped below)
+
+    if not videos and not loose_images and not bundle_targets:
+        if args.input_type == "video":
+            print(f"No videos found in {inputs_dir}")
+        elif args.input_type == "image":
+            print(f"No images found in {inputs_dir}")
+        else:
+            print(f"No videos or images found in {inputs_dir}")
         return
+
+    if args.output_format == "md" and videos:
+        print("Markdown output is only supported for image and bundle inputs; video output is HTML.", file=sys.stderr)
+        sys.exit(1)
 
     if videos:
         if not args.prompt_file.is_file():
@@ -1488,6 +1515,16 @@ def main() -> None:
         if not args.skip_prep and shutil.which("ffmpeg") is None:
             print("Could not find 'ffmpeg' on PATH. Install ffmpeg or use --skip-prep with cached inputs.", file=sys.stderr)
             sys.exit(1)
+
+    needs_image_prompt = bool(loose_images) or any(bool(list_images(bdir, recursive=True)) for bdir, _ in bundle_targets)
+    if needs_image_prompt and not args.image_prompt_file.is_file():
+        print(f"Missing image prompt file: {args.image_prompt_file}", file=sys.stderr)
+        sys.exit(1)
+    if needs_image_prompt and not args.bundle_prompt_file.is_file() and bundle_targets:
+        print(f"Missing bundle prompt file: {args.bundle_prompt_file}", file=sys.stderr)
+        sys.exit(1)
+
+    if videos:
         excluded_files = (
             sorted(p.name for p in args.excluded_dir.iterdir() if p.is_file())
             if args.excluded_dir.is_dir() else []
@@ -1517,14 +1554,11 @@ def main() -> None:
                 events_jsonl=args.events_jsonl,
             )
 
-    if images:
-        if not args.image_prompt_file.is_file():
-            print(f"Missing image prompt file: {args.image_prompt_file}", file=sys.stderr)
-            sys.exit(1)
+    if loose_images:
         image_instructions = args.image_prompt_file.read_text(encoding="utf-8")
         run_image_inputs(
-            images,
-            source_root=args.inputs_dir,
+            loose_images,
+            source_root=inputs_dir,
             work_root=args.work_dir,
             output_root=args.output_dir,
             base_instructions=image_instructions,
@@ -1537,6 +1571,51 @@ def main() -> None:
             force_rechunk=args.force_rechunk,
             events_jsonl=args.events_jsonl,
         )
+
+    if bundle_targets:
+        image_instructions = args.image_prompt_file.read_text(encoding="utf-8")
+        bundle_instructions = args.bundle_prompt_file.read_text(encoding="utf-8")
+        main_reporter = Reporter(jsonl=args.events_jsonl)
+        for bdir, has_videos in bundle_targets:
+            has_images = bool(list_images(bdir, recursive=True))
+            nested_videos = sorted(
+                p.relative_to(bdir).as_posix()
+                for p in bdir.rglob("*")
+                if p.is_file() and p.suffix.lower() in VIDEO_EXTS
+            )
+            if not has_images:
+                main_reporter.log(
+                    f"[bundle] Skipping {bdir.name}: no images found (video files inside bundles are not supported in M2).",
+                    event="bundle_unsupported_input",
+                    kind="image_bundle",
+                    bundle=bdir.name,
+                    ignored_files=nested_videos,
+                )
+                continue
+            if has_videos and nested_videos:
+                main_reporter.log(
+                    f"[bundle] {bdir.name}: ignoring {len(nested_videos)} video file(s) inside bundle (images-only bundles in M2).",
+                    event="bundle_unsupported_input",
+                    kind="image_bundle",
+                    bundle=bdir.name,
+                    ignored_files=nested_videos,
+                )
+            run_bundle_job(
+                bdir,
+                bundle_name=bdir.name,
+                work_root=args.work_dir,
+                output_root=args.output_dir,
+                image_instructions=image_instructions,
+                bundle_instructions=bundle_instructions,
+                output_language=args.output_language,
+                model=args.model,
+                attach=args.attach,
+                max_width=args.max_width,
+                hash_threshold=args.hash_threshold,
+                max_retries=2,
+                force_rechunk=args.force_rechunk,
+                events_jsonl=args.events_jsonl,
+            )
 
 
 if __name__ == "__main__":
