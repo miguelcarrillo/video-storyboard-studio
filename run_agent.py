@@ -1,54 +1,26 @@
 import argparse
-import os
 import sys
-import shutil
-import subprocess
 from pathlib import Path
+
+from build_storyboard import invoke_opencode as _invoke_opencode
 
 
 def invoke_opencode(prompt: str, run_dir: Path, workdir: Path, model: str | None, attach: str | None) -> str:
-    exe = shutil.which("opencode")
-    if not exe:
-        raise FileNotFoundError("Could not find 'opencode' on PATH.")
-
-    run_dir.mkdir(parents=True, exist_ok=True)
-    prompt_file = run_dir / "prompt_run.md"
-    prompt_file.write_text(prompt, encoding="utf-8")
-
-    short_instruction = f"Read and follow all instructions in {prompt_file.resolve()}"
-    args = ["run", "--format", "default"]
-    if model:
-        args.extend(["--model", model])
-    if attach:
-        args.extend(["--attach", attach])
-    args.append(short_instruction)
-
-    if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
-        cmd = ["cmd.exe", "/d", "/s", "/c", exe, *args]
-    else:
-        cmd = [exe, *args]
-
-    res = subprocess.run(
-        cmd,
-        cwd=str(workdir),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"opencode run failed (exit {res.returncode}):\n{res.stderr or res.stdout}")
-    return res.stdout
+    """Delegate to the shared OpenCode invocation (Windows-safe quoting + --server)."""
+    return _invoke_opencode(prompt, run_dir=run_dir, workdir=workdir, model=model, attach=attach)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Direct OpenCode CLI to build storyboard and trajectory artifacts.")
+    parser = argparse.ArgumentParser(
+        description="Legacy direct OpenCode agent runner (writes files itself via the agent). "
+        "Use build_storyboard.py for the validated pipeline."
+    )
     parser.add_argument("--work-dir", type=Path, default=Path("work"))
     parser.add_argument("--output-dir", type=Path, default=Path("output"))
     parser.add_argument("--prompt-file", type=Path, default=Path("prompts/agent_v1.md"))
     parser.add_argument("--video-stem", default=None, help="Optional single video folder inside --work-dir")
     parser.add_argument("--model", default=None, help="Provider/model passed to opencode run")
-    parser.add_argument("--attach", default=None, help="Optional running opencode serve URL")
+    parser.add_argument("--attach", "--server", dest="attach", default=None, help="Optional running opencode serve URL (passed as --server).")
     args = parser.parse_args()
 
     if not args.prompt_file.exists():

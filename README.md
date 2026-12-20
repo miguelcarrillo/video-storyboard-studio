@@ -6,6 +6,7 @@
 ![ffmpeg](https://img.shields.io/badge/ffmpeg-required-007808)
 ![faster-whisper](https://img.shields.io/badge/faster--whisper-local%20ASR-62d26f)
 ![OpenCode](https://img.shields.io/badge/OpenCode-agentic%20synthesis-000000)
+![Tests](https://github.com/miguelcarrillo/video-storyboard-studio/actions/workflows/tests.yml/badge.svg)
 
 ![Video Storyboard Studio output](docs/screenshots/storyboard.png)
 
@@ -41,9 +42,9 @@ Feeding only the transcript to an LLM loses the visuals. Dumping frames or raw O
 - **Zero visual narration** — titles generalize the underlying concept; summaries avoid “as shown in the diagram…” bloat.
 - **Smart card merging** — consecutive beats with an unchanged primary visual can become one card with a generalized title, combined takeaway, optional `sub_points` bullets, a chosen representative frame, and a timestamp range like `01:27–01:32`.
 - **pHash frame deduplication** — near-identical frames are dropped before the agent sees them, keeping prompts lean.
-- **Long-video time-window chunking** — overlapping windows (`600s` with `20s` overlap by default, auto at ≥15 min), cached per-window JSON, boundary deduplication, and merged output.
+- **Long-video time-window chunking** — overlapping windows (`600s` with `20s` overlap by default, auto at ≥15 min), cached per-window JSON with prompt/language/model/input fingerprints (stale caches regenerate automatically; `--force-rechunk` overrides), boundary deduplication, and merged output.
 - **Bilingual output** — `--output-language en|es` switches both the generated storyboard text and HTML interface labels.
-- **Auditable artifacts** — `storyboard.json`, `trajectory.json`, `trajectory.md`, raw attempt logs, and cached chunk files in `work/<stem>/`.
+- **Auditable artifacts** — `storyboard.json` (including per-chunk `chunk_summaries`), `trajectory.json` (with pipeline version, language, model, and prompt hash), `trajectory.md`, raw attempt logs, and cached chunk files in `work/<stem>/`.
 - **Local preprocessing** — only the synthesis step calls OpenCode; audio extraction, frame filtering, and transcription stay on your machine.
 
 ---
@@ -79,7 +80,7 @@ flowchart LR
 | --- | --- |
 | ![Storyboard with frames](docs/screenshots/storyboard.png) | ![Text-only storyboard mode](docs/screenshots/text-only.png) |
 
-The generated HTML is self-contained apart from the referenced frame images: fonts and styles are embedded, there are no external CSS/JS requests, and **Print / Save PDF** uses print-specific styles.
+The generated HTML is self-contained apart from the referenced frame images: fonts and styles are embedded, there are no external CSS/JS requests, and **Print / Save PDF** uses print-specific styles. The example screenshots above are generated from a synthetic demo storyboard rendered by the pipeline's HTML renderer.
 
 ---
 
@@ -196,8 +197,8 @@ python build_storyboard.py `
 ```
 
 - Lower `--sample-fps` (e.g., `0.5`) and raise `--hash-threshold` (e.g., `7`) for slide-heavy talks to keep prompts lean.
-- Completed chunks are saved as `work\<stem>\chunks\chunk_XX_....json`. Re-running the same command resumes from cached chunks.
-- After changing the prompt or `--output-language`, delete `work\<stem>\chunks\*.json` first so cached chunk outputs are regenerated.
+- Completed chunks are saved as `work\<stem>\chunks\chunk_XX_....json` with a matching `.meta.json` fingerprint. Re-running the same command resumes from matching cached chunks.
+- Changing the prompt, `--output-language`, model, window settings, transcript, or frames makes affected chunks stale; they are detected and regenerated automatically. Use `--force-rechunk` to ignore all cached chunks explicitly.
 - Use `--skip-prep` to reuse existing `transcript.json` and `candidate_frames.json` and re-run only synthesis + rendering.
 
 ---
@@ -235,9 +236,22 @@ python build_storyboard.py --output-language es
 | `--chunk-seconds` | `600.0` | Window length when chunking |
 | `--chunk-overlap-seconds` | `20.0` | Overlap between adjacent windows |
 | `--output-language` / `--language` | `en` | Output language: `en` or `es` |
+| `--force-rechunk` | `False` | Ignore cached chunk JSON and regenerate every window |
 | `--model` | `None` | Optional OpenCode model override |
 | `--attach` / `--server` | `None` | URL of a running `opencode serve` instance |
 | `--skip-prep` | `False` | Reuse cached `transcript.json` and `candidate_frames.json` |
+
+---
+
+## Tests and CI
+
+The repository includes an offline `unittest` suite covering time-window slicing, chunk cache invalidation, parsing/validation, merging, prompt construction, HTML rendering/localization, and pipeline orchestration. It needs no ffmpeg, Whisper model, or OpenCode server:
+
+```powershell
+python -m unittest discover -v
+```
+
+GitHub Actions runs the same suite on every push and pull request (`.github/workflows/tests.yml`), and Dependabot checks Python and GitHub Actions updates weekly.
 
 ---
 
@@ -275,14 +289,17 @@ video-storyboard-studio/
 │   ├── agent_v1.md            # Prompt history
 │   └── agent_v2.md
 ├── system-design/             # Design tokens, font, component kit, brand assets
-├── docs/screenshots/          # README screenshots
+├── docs/screenshots/          # README screenshots (synthetic demo storyboard)
+├── tests/                     # Offline unit/integration tests
+├── .github/                   # CI workflow + Dependabot config
 ├── grade_helper.py            # Interactive evaluation grader
-├── prep_inputs.py             # Standalone prep utility (audio, frames, transcript)
-├── run_agent.py               # Direct OpenCode agent runner
+├── prep_inputs.py             # Preprocessing utility (shared audio/frame/transcript code)
+├── run_agent.py               # Legacy direct-write OpenCode agent runner (v1 prompt schema)
 ├── serve_opencode.ps1         # Helper to start local OpenCode server
 ├── USER_MANUAL.md             # Detailed usage scenarios and troubleshooting
 ├── NEXT_PHASES_PLAN.md        # Roadmap: multi-domain wiki & AI context hub
 ├── requirements.txt           # Python dependencies
+├── LICENSE                    # MIT License
 └── README.md
 ```
 

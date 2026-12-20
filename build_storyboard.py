@@ -1,5 +1,6 @@
 import argparse
 import base64
+import hashlib
 import html
 import json
 import math
@@ -8,12 +9,17 @@ import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import imagehash
 from faster_whisper import WhisperModel
 from PIL import Image
+
+PIPELINE_VERSION = "1.0.0"
+CHUNK_CACHE_VERSION = 2
+MAX_OVERALL_SUMMARY_CHARS = 600
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi"}
 
@@ -90,7 +96,7 @@ def format_mmss(sec: float) -> str:
 
 def parse_finite_float(value: object, default: float = 0.0) -> float:
     """Convert a JSON value to a finite float without passing unknown types to float()."""
-    if not isinstance(value, (int, float, str)):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return default
     try:
         result = float(value)
@@ -212,6 +218,31 @@ def slice_for_window(
         if win_start <= parse_finite_float(fr.get("seconds", 0.0)) <= (win_end + frame_tail_pad)
     ]
     return win_transcript, win_frames
+
+
+def chunk_fingerprint(
+    *,
+    base_instructions: str,
+    output_language: str,
+    model: str | None,
+    win_start: float,
+    win_end: float,
+    win_transcript: list[dict],
+    win_frames: list[dict],
+) -> str:
+    """Stable fingerprint of everything that can change a chunk's synthesis result."""
+    payload = {
+        "cache_version": CHUNK_CACHE_VERSION,
+        "pipeline_version": PIPELINE_VERSION,
+        "prompt_sha256": hashlib.sha256(base_instructions.encode("utf-8")).hexdigest(),
+        "output_language": output_language,
+        "model": model,
+        "window": {"start": win_start, "end": win_end},
+        "transcript": win_transcript,
+        "frames": win_frames,
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def invoke_opencode(prompt_text: str, run_dir: Path, workdir: Path, model: str | None, attach: str | None) -> str:
@@ -504,6 +535,14 @@ def _norm_title_tokens(title: str) -> set[str]:
     return {w for w in words if len(w) > 2 and w not in stop}
 
 
+def _truncate_summary(text: str, limit: int = MAX_OVERALL_SUMMARY_CHARS) -> str:
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    cut = text[: max(1, limit - 1)].rsplit(" ", 1)[0].rstrip(" ,;:.")
+    return (cut or text[: max(1, limit - 1)].rstrip()) + "…"
+
+
 def merge_chunk_results(
     chunk_pairs: list[tuple[str, dict[str, Any], dict[str, Any]]],
     fallback_title: str,
@@ -512,7 +551,7 @@ def merge_chunk_results(
     dedup_window_sec: float = 8.0,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     video_title = fallback_title
-    summaries: list[str] = []
+    chunk_summaries: list[dict[str, str]] = []
     all_moments: list[dict[str, Any]] = []
 
     key_decisions: list[str] = []
@@ -522,8 +561,9 @@ def merge_chunk_results(
     for label, sb, tr in chunk_pairs:
         if sb.get("video_title") and video_title == fallback_title:
             video_title = sb["video_title"]
-        if sb.get("overall_summary"):
-            summaries.append(f"[{label}] {sb['overall_summary'].strip()}")
+        summary_text = str(sb.get("overall_summary") or "").strip()
+        if summary_text:
+            chunk_summaries.append({"chunk": label, "summary": summary_text})
 
         for m in sb.get("moments", []):
             m_copy = dict(m)
@@ -580,9 +620,22 @@ def merge_chunk_results(
     if removed_count > 0:
         key_decisions.append(f"Deduplicated {removed_count} overlapping boundary moment(s) across time windows.")
 
+    if len(chunk_summaries) == 1:
+        overall_summary = chunk_summaries[0]["summary"]
+    elif chunk_summaries:
+        combined = " ".join(item["summary"] for item in chunk_summaries)
+        overall_summary = _truncate_summary(combined, MAX_OVERALL_SUMMARY_CHARS)
+        if len(combined) > MAX_OVERALL_SUMMARY_CHARS:
+            key_decisions.append(
+                f"Chunk summaries preserved per window; overall_summary capped at {MAX_OVERALL_SUMMARY_CHARS} characters."
+            )
+    else:
+        overall_summary = ""
+
     merged_storyboard = {
         "video_title": video_title,
-        "overall_summary": " ".join(summaries).strip(),
+        "overall_summary": overall_summary,
+        "chunk_summaries": chunk_summaries,
         "moments": deduped,
     }
     merged_trajectory = {
@@ -770,6 +823,7 @@ def render_storyboard_html(storyboard: dict[str, Any], frames_rel_prefix: str, o
       line-height: var(--brand-line-height-heading);
       font-weight: 700;
       letter-spacing: -0.02em;
+      overflow-wrap: anywhere;
     }}
     .toolbar {{ display: flex; flex-wrap: wrap; gap: var(--brand-size-xs); flex-shrink: 0; }}
     main {{
@@ -796,6 +850,7 @@ def render_storyboard_html(storyboard: dict[str, Any], frames_rel_prefix: str, o
       line-height: var(--brand-line-height-heading);
       font-weight: 700;
       color: var(--brand-color-text);
+      overflow-wrap: anywhere;
     }}
     .meta {{
       display: flex;
@@ -805,7 +860,7 @@ def render_storyboard_html(storyboard: dict[str, Any], frames_rel_prefix: str, o
       margin: 0 0 var(--brand-size);
       font-size: var(--brand-font-size-sm);
       line-height: 1;
-      color: var(--brand-color-text-tertiary);
+      color: var(--brand-color-text-secondary);
     }}
     .badge {{
       display: inline-flex;
@@ -831,11 +886,11 @@ def render_storyboard_html(storyboard: dict[str, Any], frames_rel_prefix: str, o
       flex-shrink: 0;
     }}
     .ts {{ font-variant-numeric: tabular-nums; color: var(--brand-color-text-secondary); }}
-    .idx {{ margin-left: auto; font-variant-numeric: tabular-nums; }}
-    .summary {{ margin: 0; color: var(--brand-color-text); }}
+    .idx {{ margin-left: auto; font-variant-numeric: tabular-nums; color: var(--brand-color-text-secondary); }}
+    .summary {{ margin: 0; color: var(--brand-color-text); overflow-wrap: anywhere; }}
     .sub-points {{ margin: 0; padding-left: 20px; color: var(--brand-color-text); }}
     .summary + .sub-points {{ margin-top: var(--brand-size-sm); }}
-    .sub-points li {{ margin: 0 0 var(--brand-size-xs); padding-left: 2px; }}
+    .sub-points li {{ margin: 0 0 var(--brand-size-xs); padding-left: 2px; overflow-wrap: anywhere; }}
     .sub-points li::marker {{ color: var(--brand-color-link); }}
     .sub-points li:last-child {{ margin-bottom: 0; }}
     .media-col {{ min-width: 0; }}
@@ -851,7 +906,7 @@ def render_storyboard_html(storyboard: dict[str, Any], frames_rel_prefix: str, o
     .cap, .empty {{
       margin-top: var(--brand-size-xs);
       font-size: var(--brand-font-size-sm);
-      color: var(--brand-color-text-tertiary);
+      color: var(--brand-color-text-secondary);
     }}
     .cap {{ overflow-wrap: anywhere; }}
     .empty {{
@@ -902,6 +957,9 @@ def render_storyboard_html(storyboard: dict[str, Any], frames_rel_prefix: str, o
       header {{ flex-direction: column; align-items: stretch; }}
       .card {{ grid-template-columns: minmax(0, 1fr); }}
       .toolbar {{ justify-content: flex-start; }}
+    }}
+    @media (prefers-reduced-motion: reduce) {{
+      button {{ transition: none; }}
     }}
     @media print {{
       body {{ background: #ffffff; color: #000000; }}
@@ -1011,11 +1069,14 @@ def run_chunked(
     attach: str | None,
     max_retries: int,
     output_language: str = "en",
+    force_rechunk: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     duration = estimate_duration(transcript, frames)
     windows = build_time_windows(duration, chunk_sec=chunk_sec, overlap_sec=overlap_sec)
     chunks_dir = v_dir / "chunks"
     chunks_dir.mkdir(parents=True, exist_ok=True)
+    language = output_language if output_language in SUPPORTED_LANGUAGES else "en"
+    prompt_sha = hashlib.sha256(base_instructions.encode("utf-8")).hexdigest()
 
     print(f"[{stem}] Processing {len(windows)} time window(s) (~{duration:.0f}s total, chunk={chunk_sec}s, overlap={overlap_sec}s)...")
     chunk_pairs: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
@@ -1025,24 +1086,50 @@ def run_chunked(
         end_for_label = w_end if math.isfinite(w_end) else max(duration, w_start)
         label = f"chunk_{idx:02d}_{format_mmss(w_start).replace(':', '')}-{format_mmss(end_for_label).replace(':', '')}"
         cached_parsed = chunks_dir / f"{label}.json"
-
-        if cached_parsed.exists():
-            parsed = json.loads(cached_parsed.read_text(encoding="utf-8"))
-            sb, tr = validate_and_split(
-                parsed=parsed,
-                valid_frames=valid_frames,
-                fallback_title=stem,
-                video_name=video_name,
-                excluded_files=excluded_files,
-            )
-            chunk_pairs.append((label, sb, tr))
-            print(f"[{stem}] Reused cached {label} ({len(sb['moments'])} moments).")
-            continue
+        cached_meta = chunks_dir / f"{label}.meta.json"
 
         win_transcript, win_frames = slice_for_window(transcript, frames, w_start, w_end)
         if not win_transcript and not win_frames:
             print(f"[{stem}] Skipping empty {label}.")
             continue
+
+        fingerprint = chunk_fingerprint(
+            base_instructions=base_instructions,
+            output_language=language,
+            model=model,
+            win_start=w_start,
+            win_end=w_end,
+            win_transcript=win_transcript,
+            win_frames=win_frames,
+        )
+
+        if not force_rechunk and cached_parsed.exists():
+            cache_hit = False
+            try:
+                meta = json.loads(cached_meta.read_text(encoding="utf-8"))
+                cache_hit = meta.get("fingerprint") == fingerprint
+            except (OSError, json.JSONDecodeError):
+                cache_hit = False
+
+            if cache_hit:
+                try:
+                    parsed_cached = json.loads(cached_parsed.read_text(encoding="utf-8"))
+                    sb_cached, tr_cached = validate_and_split(
+                        parsed=parsed_cached,
+                        valid_frames=valid_frames,
+                        fallback_title=stem,
+                        video_name=video_name,
+                        excluded_files=excluded_files,
+                    )
+                    chunk_pairs.append((label, sb_cached, tr_cached))
+                    print(f"[{stem}] Reused cached {label} ({len(sb_cached['moments'])} moments).")
+                    continue
+                except Exception as exc:
+                    print(f"[{stem}] Cached {label} invalid ({exc}); regenerating.")
+            else:
+                print(f"[{stem}] Cache stale for {label} (prompt/language/model/window/input changed); regenerating.")
+        elif force_rechunk and cached_parsed.exists():
+            print(f"[{stem}] --force-rechunk: ignoring cached {label}.")
 
         win_info = {
             "chunk_index": idx,
@@ -1066,7 +1153,7 @@ def run_chunked(
                 frames=win_frames,
                 window_info=win_info,
                 repair_error=last_err,
-                output_language=output_language,
+                output_language=language,
             )
             print(f"[{stem}] {label} ({win_info['window_label']}) attempt {attempt + 1}/{max_retries + 1}...")
             try:
@@ -1091,6 +1178,22 @@ def run_chunked(
             raise RuntimeError(f"[{stem}] Failed on {label}: {last_err}")
 
         cached_parsed.write_text(json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8")
+        cache_meta = {
+            "cache_version": CHUNK_CACHE_VERSION,
+            "pipeline_version": PIPELINE_VERSION,
+            "fingerprint": fingerprint,
+            "prompt_sha256": prompt_sha,
+            "output_language": language,
+            "model": model,
+            "window": {
+                "label": label,
+                "start_sec": w_start,
+                "end_sec": end_for_label,
+                "window_label": win_info["window_label"],
+            },
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        cached_meta.write_text(json.dumps(cache_meta, ensure_ascii=False, indent=2), encoding="utf-8")
         chunk_pairs.append((label, sb, tr))
 
     return merge_chunk_results(
@@ -1121,6 +1224,7 @@ def process_video(
     overlap_sec: float = 20.0,
     max_retries: int = 2,
     output_language: str = "en",
+    force_rechunk: bool = False,
 ) -> None:
     stem = video_path.stem
     v_dir = work_root / stem
@@ -1165,6 +1269,7 @@ def process_video(
             attach=attach,
             max_retries=max_retries,
             output_language=output_language,
+            force_rechunk=force_rechunk,
         )
     else:
         try:
@@ -1205,7 +1310,14 @@ def process_video(
                 attach=attach,
                 max_retries=max_retries,
                 output_language=output_language,
+                force_rechunk=force_rechunk,
             )
+
+    trajectory["pipeline_version"] = PIPELINE_VERSION
+    trajectory["output_language"] = output_language if output_language in SUPPORTED_LANGUAGES else "en"
+    trajectory["prompt_sha256"] = hashlib.sha256(base_instructions.encode("utf-8")).hexdigest()
+    trajectory["model"] = model
+    trajectory["chunk_mode"] = chunk_mode
 
     (v_dir / "storyboard.json").write_text(json.dumps(storyboard, ensure_ascii=False, indent=2), encoding="utf-8")
     (v_dir / "trajectory.json").write_text(json.dumps(trajectory, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1250,6 +1362,7 @@ def main() -> None:
     parser.add_argument("--model", default=None)
     parser.add_argument("--attach", "--server", dest="attach", default=None, help="Optional running OpenCode server URL (passed as --server).")
     parser.add_argument("--skip-prep", action="store_true", help="Reuse existing transcript.json and candidate_frames.json")
+    parser.add_argument("--force-rechunk", action="store_true", help="Ignore cached chunk JSON and regenerate every time window.")
     args = parser.parse_args()
 
     if args.sample_fps <= 0:
@@ -1311,6 +1424,7 @@ def main() -> None:
             chunk_sec=args.chunk_seconds,
             overlap_sec=args.chunk_overlap_seconds,
             output_language=args.output_language,
+            force_rechunk=args.force_rechunk,
         )
 
 

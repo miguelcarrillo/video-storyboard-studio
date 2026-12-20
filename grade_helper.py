@@ -119,6 +119,10 @@ def grade_storyboard(sb_path: Path, run_num: int) -> dict:
         print(f"--- Moment #{idx}/{len(moments)} [{ts}] ({cat}) ---")
         print(f"Title:     {title}")
         print(f"Summary:   {speech}")
+        raw_points = m.get("sub_points") or []
+        sub_points = [str(point).strip() for point in raw_points if str(point).strip()] if isinstance(raw_points, list) else []
+        for point in sub_points:
+            print(f"  - {point}")
         print(f"Frame:     {frame_file or 'None'}")
         if rationale:
             print(f"Rationale: {rationale}")
@@ -137,6 +141,7 @@ def grade_storyboard(sb_path: Path, run_num: int) -> dict:
             "timestamp": ts,
             "category": cat,
             "title": title,
+            "sub_points": sub_points,
             "frame_file": frame_file,
             "status": status,
             "lever": lever,

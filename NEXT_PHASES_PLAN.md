@@ -41,12 +41,13 @@ knowledge-hub/
 
 ## 3. Phased Implementation Plan
 
-### Phase 1: Storyboard Polish — Smart Card Merging for Visually Coupled Beats
+### Phase 1: Storyboard Polish — Smart Card Merging for Visually Coupled Beats (✅ Completed in v1.0.0)
 **Goal:** Eliminate adjacent near-duplicate cards when the visual frame barely changes while narration unpacks a tightly coupled sub-point.
 
-* **Key Deliverables:**
-  * Update `prompts/agent_final.md` with explicit **visual-coupling merge rules**: combine consecutive moments into one card when the primary visual anchor remains largely unchanged and the speech continues the same concept/step, using a generalized heading and a cohesive 2–4 sentence summary (or concise sub-bullets).
-  * Optional schema support in `build_storyboard.py` for `time_range` (e.g., `01:27–01:32`) or `key_points` list inside the left card column.
+* **Delivered:**
+  * `prompts/agent_final.md` includes explicit **visual-coupling merge rules**: consecutive moments sharing a largely unchanged primary visual and tightly coupled sub-points merge into one card with a generalized heading, concise combined takeaway, chosen representative frame, and timestamp range (e.g., `01:27–01:32` with `seconds` as the primary/start timestamp).
+  * `build_storyboard.py` supports timestamp ranges (in `timestamp` or via `end_timestamp`/`end_seconds`), optional bullet lists in `sub_points` (with `sections` accepted as an alias), and renders them in the left column. Note: the earlier working names `time_range` / `key_points` are normalized to this canonical schema.
+  * HTML output refined with the System Design design system, collapsible images, title-first card hierarchy, `--output-language en|es`, and chunk cache invalidation.
 * **Exit Criteria:** Visually coupled moments (such as multi-part annotations over the same code/diagram slide) render as single well-proportioned cards without losing important steps.
 
 ---
@@ -102,7 +103,7 @@ knowledge-hub/
 
 | Milestone | Scope | Primary Outcome |
 | :--- | :--- | :--- |
-| **M1** | Card-merging update in `agent_final.md` + `build_storyboard.py` | Cleaner visual pacing on dense tutorials |
+| **M1 ✅** | Card-merging update in `agent_final.md` + `build_storyboard.py` (completed, tagged v1.0.0) | Cleaner visual pacing on dense tutorials |
 | **M2** | Screenshot extraction + subfolder `--batch-mode bundle` (`md` / `html`) | Turn screenshot dumps into single coherent guides |
 | **M3** | `inbox/` watcher/runner + state tracking + Obsidian `[[wikilink]]` writer | Automated personal wiki with bidirectional storyboard links |
 | **M4** | Domain `CONTEXT.md` / `MEMORY.md` updater + staged skill generator | Cross-tool AI memory & reusable skills across all projects |
