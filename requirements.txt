@@ -1,0 +1,4 @@
+# Core runtime dependencies (Python 3.10+; tested on Python 3.14 / Windows)
+faster-whisper==1.2.1
+ImageHash==5.0.3
+pillow==13.0.0

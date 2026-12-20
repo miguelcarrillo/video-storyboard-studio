@@ -1,0 +1,308 @@
+# Video Storyboard Studio
+
+**Turn technical videos into clean, deduplicated visual storyboards — with an auditable decision trail.**
+
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![ffmpeg](https://img.shields.io/badge/ffmpeg-required-007808)
+![faster-whisper](https://img.shields.io/badge/faster--whisper-local%20ASR-62d26f)
+![OpenCode](https://img.shields.io/badge/OpenCode-agentic%20synthesis-000000)
+
+![Video Storyboard Studio output](docs/screenshots/storyboard.png)
+
+A hybrid pipeline that converts technical videos into two-column HTML storyboards: concise takeaways on the left, the matching key frame on the right, and a full trajectory log behind the scenes.
+
+Built for tutorials, talks, code walkthroughs, and diagram-heavy videos where the transcript alone loses the visual context — but a wall of screenshots is not a summary either.
+
+---
+
+## Why this exists
+
+Technical videos contain two kinds of signal at once:
+
+- **What is being said** — concepts, steps, pitfalls, comparisons.
+- **What is on screen** — diagrams, code evolution, UI state, architecture.
+
+Feeding only the transcript to an LLM loses the visuals. Dumping frames or raw OCR loses the point. Asking a model to do everything in one shot is hard to validate and hard to debug.
+
+**Video Storyboard Studio splits the work:**
+
+- **Deterministic Python** handles media work: audio extraction, frame sampling, perceptual-hash frame deduplication, local transcription with `faster-whisper`, schema validation, chunk stitching, and HTML rendering.
+- **OpenCode + a strict prompt** handles interpretation: selecting substantive moments, matching the right frame with visual-lag awareness, generalizing the title, and writing short takeaways under a strict anti-narration rule.
+- **A trajectory log** records what was used, ignored, merged, or uncertain, so output quality is reviewable instead of opaque.
+
+---
+
+## Features
+
+- **Two-column visual storyboards** — clean HTML with the takeaway left and representative frame right, styled with the included System Design tokens and embedded JetBrains Mono font.
+- **Text-only reading mode** — one click on **Hide images / Show images** collapses all frames into a pure text flow; works for print too.
+- **Clean card hierarchy** — title first, compact metadata row beneath it (category pill, timestamp/range, card index), no oversized summary banner.
+- **Evidence-first synthesis** — transcript segments and candidate frames are passed together; the agent inspects up to +2–4s after speech starts to catch visual reveal lag.
+- **Zero visual narration** — titles generalize the underlying concept; summaries avoid “as shown in the diagram…” bloat.
+- **Smart card merging** — consecutive beats with an unchanged primary visual can become one card with a generalized title, combined takeaway, optional `sub_points` bullets, a chosen representative frame, and a timestamp range like `01:27–01:32`.
+- **pHash frame deduplication** — near-identical frames are dropped before the agent sees them, keeping prompts lean.
+- **Long-video time-window chunking** — overlapping windows (`600s` with `20s` overlap by default, auto at ≥15 min), cached per-window JSON, boundary deduplication, and merged output.
+- **Bilingual output** — `--output-language en|es` switches both the generated storyboard text and HTML interface labels.
+- **Auditable artifacts** — `storyboard.json`, `trajectory.json`, `trajectory.md`, raw attempt logs, and cached chunk files in `work/<stem>/`.
+- **Local preprocessing** — only the synthesis step calls OpenCode; audio extraction, frame filtering, and transcription stay on your machine.
+
+---
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[Video file] --> B[ffmpeg<br/>16 kHz mono WAV + sampled frames]
+    B --> C[pHash frame dedupe]
+    B --> D[faster-whisper<br/>timestamped transcript]
+    C --> E[Optional time-window chunking]
+    D --> E
+    E --> F[OpenCode + prompts/agent_final.md<br/>language, window & anti-narration rules]
+    F --> G[Validate & split JSON<br/>chunk-boundary dedupe]
+    G --> H[output/&lt;stem&gt;.html]
+    G --> I[storyboard.json<br/>trajectory.json + trajectory.md]
+```
+
+1. **Extract** — `ffmpeg` writes a 16 kHz mono WAV and samples frames at the configured FPS (downscaled to `--max-width`).
+2. **Deduplicate** — each sampled frame is compared to the previous kept frame via perceptual hash (`imagehash.phash`); minor cursor jitter and static segments are discarded.
+3. **Transcribe** — `faster-whisper` runs locally with VAD filtering and produces timestamped segments.
+4. **Synthesize** — OpenCode reads `prompts/agent_final.md` plus a JSON payload of transcript segments and candidate frame metadata, and returns ONLY a structured JSON object.
+5. **Validate** — Python checks the schema, validates frame filenames, normalizes categories, timestamp ranges, and optional sub-points.
+6. **Chunk long videos** — when enabled (or auto above the threshold), each overlapping window is analyzed separately, cached, then merged with boundary deduplication.
+7. **Render** — final HTML plus structured JSON and audit trajectory logs are written locally.
+
+---
+
+## Screenshots
+
+| Visual storyboard | Text-only flow (`Hide images`) |
+| --- | --- |
+| ![Storyboard with frames](docs/screenshots/storyboard.png) | ![Text-only storyboard mode](docs/screenshots/text-only.png) |
+
+The generated HTML is self-contained apart from the referenced frame images: fonts and styles are embedded, there are no external CSS/JS requests, and **Print / Save PDF** uses print-specific styles.
+
+---
+
+## Quick start (Windows PowerShell)
+
+### 1. Prerequisites
+
+- **Python 3.10+** (tested with Python 3.14)
+- **ffmpeg** available on `PATH`
+- **OpenCode CLI** available on `PATH` and authenticated (the pipeline invokes `opencode run`)
+- Git (optional for downloading the repo)
+
+Check they are visible:
+
+```powershell
+python --version
+ffmpeg -version
+opencode --version
+```
+
+### 2. Clone and set up a virtual environment
+
+```powershell
+git clone https://github.com/miguelcarrillo/video-storyboard-studio.git
+cd video-storyboard-studio
+
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+If PowerShell blocks script activation, allow it for the current window only:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\.venv\Scripts\Activate.ps1
+```
+
+You can also skip activation and call the venv interpreter directly: `.\.venv\Scripts\python.exe build_storyboard.py ...`
+
+### 3. Add a video and run
+
+```powershell
+New-Item -ItemType Directory -Force -Path .\videos, .\work, .\output | Out-Null
+Copy-Item "C:\path\to\your-video.mp4" .\videos\
+```
+
+The first run downloads the Whisper model (`base` by default) and then processes every video in `videos/`:
+
+```powershell
+python build_storyboard.py `
+  --sample-fps 1.0 `
+  --hash-threshold 5 `
+  --attach "http://127.0.0.1:4096"
+```
+
+> `--attach` is optional. Without it, the script spawns `opencode run` directly for each request. With a persistent local server you avoid cold-start overhead per video/chunk.
+
+To start that persistent server in a second terminal:
+
+```powershell
+.\serve_opencode.ps1 -Port 4096
+```
+
+If the server requires authentication, set `$env:OPENCODE_PASSWORD` in the terminal running the script. See `USER_MANUAL.md` for details.
+
+### 4. Open the result
+
+```powershell
+Start-Process ".\output\<video-stem>.html"
+```
+
+Each output HTML sits beside its structured data in `work\<video-stem>\`:
+
+```text
+work\<stem>\
+├── audio.wav
+├── transcript.json
+├── candidate_frames.json
+├── frames\                    # deduplicated JPGs referenced by the HTML
+├── chunks\                    # cached per-window results for long videos
+├── storyboard.json            # validated moments
+├── trajectory.json            # machine-readable decision log
+├── trajectory.md              # human-readable audit log
+└── raw_attempt_*.txt          # raw OpenCode responses
+output\
+└── <stem>.html                # final two-column storyboard
+```
+
+---
+
+## Long videos and chunking
+
+Long videos can produce hundreds of candidate frames and oversized prompts. Time-window chunking analyzes overlapping segments, caches each window, and stitches a unified storyboard.
+
+Auto mode is on by default for videos ≥ 15 minutes (`900s`). Force it with `--chunk-mode on`:
+
+```powershell
+$env:OPENCODE_PASSWORD = "your-server-password"   # if your server requires auth
+
+python build_storyboard.py `
+  --videos-dir .\videos_40m `
+  --prompt-file prompts\agent_final.md `
+  --sample-fps 0.5 `
+  --hash-threshold 7 `
+  --max-width 1024 `
+  --chunk-mode on `
+  --chunk-seconds 600 `
+  --chunk-overlap-seconds 20 `
+  --output-language es `
+  --attach "http://127.0.0.1:4096"
+```
+
+- Lower `--sample-fps` (e.g., `0.5`) and raise `--hash-threshold` (e.g., `7`) for slide-heavy talks to keep prompts lean.
+- Completed chunks are saved as `work\<stem>\chunks\chunk_XX_....json`. Re-running the same command resumes from cached chunks.
+- After changing the prompt or `--output-language`, delete `work\<stem>\chunks\*.json` first so cached chunk outputs are regenerated.
+- Use `--skip-prep` to reuse existing `transcript.json` and `candidate_frames.json` and re-run only synthesis + rendering.
+
+---
+
+## Output language
+
+```powershell
+# English (default)
+python build_storyboard.py --output-language en
+
+# Spanish
+python build_storyboard.py --output-language es
+```
+
+`--language` is accepted as an alias. The chosen language is injected into the agent prompt (titles, summaries, sub-points, trajectory text) and also localizes the HTML interface (`Print / Save PDF`, `Hide images`, category labels). Allowed category enum values and JSON keys remain canonical English for reliable validation.
+
+---
+
+## CLI reference (`build_storyboard.py`)
+
+| Flag | Default | Purpose |
+| :--- | :--- | :--- |
+| `--videos-dir` | `videos` | Folder containing input videos (`.mp4`, `.mkv`, `.mov`, `.webm`, `.avi`) |
+| `--excluded-dir` | `excluded` | Folder whose filenames are listed as ignored in trajectory logs |
+| `--work-dir` | `work` | Working directory for audio, frames, transcripts, caches, JSONs |
+| `--output-dir` | `output` | Output directory for rendered `.html` storyboards |
+| `--prompt-file` | `prompts/agent_final.md` | Agent instruction file passed to OpenCode |
+| `--whisper-model` | `base` | `faster-whisper` model size (`tiny`, `base`, `small`, `medium`, `large-v3`) |
+| `--device` | `cpu` | Whisper inference device (`cpu` or `cuda`) |
+| `--sample-fps` | `1.0` | Frame sampling rate before pHash dedupe |
+| `--hash-threshold` | `5` | Minimum pHash Hamming distance (`0–64`) to keep a frame |
+| `--max-width` | `1280` | Max width of extracted candidate JPGs |
+| `--chunk-mode` | `auto` | Time-window chunking: `auto`, `on`, or `off` |
+| `--chunk-threshold-seconds` | `900.0` | Video duration triggering `auto` chunking |
+| `--chunk-seconds` | `600.0` | Window length when chunking |
+| `--chunk-overlap-seconds` | `20.0` | Overlap between adjacent windows |
+| `--output-language` / `--language` | `en` | Output language: `en` or `es` |
+| `--model` | `None` | Optional OpenCode model override |
+| `--attach` / `--server` | `None` | URL of a running `opencode serve` instance |
+| `--skip-prep` | `False` | Reuse cached `transcript.json` and `candidate_frames.json` |
+
+---
+
+## Prompt evolution and evaluation
+
+The `prompts/` folder keeps the prompt history on purpose:
+
+- `agent_v1.md` — initial moment extraction.
+- `agent_v2.md` — deduplication, anti-narration, and stronger visual matching.
+- `agent_final.md` — the current production prompt used by `build_storyboard.py`: category constraints, visual-lag inspection, smart card merging, and output schema.
+
+`grade_helper.py` is an interactive terminal grader for reviewing a storyboard moment by moment and tracking correctness/duplication issues across runs. It writes `eval_run_<n>.json` and `eval_run_<n>.md` next to the video's work folder.
+
+See [`USER_MANUAL.md`](USER_MANUAL.md) for detailed scenarios, auditing, and troubleshooting.
+
+---
+
+## Design system
+
+The generated HTML uses the light **System Design** design system included in [`system-design/`](system-design/):
+
+- Palette: white canvas, `#f5f5f5` surfaces, black foreground, `#8c8c8c` muted text, `#dbdbdb` hairlines, `#62d26f` primary accent, `#e8834d` link/secondary accent.
+- Typography: JetBrains Mono, embedded in the output HTML so files render correctly offline.
+- Layout: 8px spacing baseline, 8px radius, 1px borders.
+
+---
+
+## Repository layout
+
+```text
+video-storyboard-studio/
+├── build_storyboard.py        # Main pipeline: prep, synthesis, chunking, validation, HTML render
+├── prompts/
+│   ├── agent_final.md         # Production prompt (default)
+│   ├── agent_v1.md            # Prompt history
+│   └── agent_v2.md
+├── system-design/             # Design tokens, font, component kit, brand assets
+├── docs/screenshots/          # README screenshots
+├── grade_helper.py            # Interactive evaluation grader
+├── prep_inputs.py             # Standalone prep utility (audio, frames, transcript)
+├── run_agent.py               # Direct OpenCode agent runner
+├── serve_opencode.ps1         # Helper to start local OpenCode server
+├── USER_MANUAL.md             # Detailed usage scenarios and troubleshooting
+├── NEXT_PHASES_PLAN.md        # Roadmap: multi-domain wiki & AI context hub
+├── requirements.txt           # Python dependencies
+└── README.md
+```
+
+---
+
+## Roadmap
+
+This repository is the v1 foundation: a standalone video-to-storyboard generator. The next phases evolve it into a multi-domain knowledge and AI context hub while keeping storyboards as a first-class artifact:
+
+1. **M1** — Smart card merging and visual-coupling polish (implemented here).
+2. **M2** — Screenshot/image extraction + subfolder batch bundling.
+3. **M3** — Periodic inbox processor + Obsidian-compatible wiki with `[[wikilinks]]` and bidirectional storyboard links.
+4. **M4** — Domain `CONTEXT.md` / `MEMORY.md`, staged reusable skills, and cross-tool AI context bridges.
+
+Full details: [`NEXT_PHASES_PLAN.md`](NEXT_PHASES_PLAN.md).
+
+---
+
+## Notes
+
+- Local artifacts (`work/`, `output/`, `videos/`, `videos_*/`, `raw_sources/`) are intentionally ignored by Git — they are large and may contain copyrighted or personal content.
+- The pipeline needs ffmpeg and a working OpenCode setup to process videos; the prompt, helpers, and HTML renderer can still be inspected and used offline.
+- Example commands are shown for Windows PowerShell; the Python pipeline itself is cross-platform.
