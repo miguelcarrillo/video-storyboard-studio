@@ -1486,16 +1486,21 @@ def main() -> None:
     else:
         loose_images = []
 
-    bundle_targets: list[tuple[Path, bool]] = []
+    bundle_targets: list[tuple[Path, list[str]]] = []
+    bundle_video_only: list[tuple[Path, list[str]]] = []
     for bdir in bundle_dirs:
         has_images = bool(list_images(bdir, recursive=True))
-        has_videos = any(p.is_file() and p.suffix.lower() in VIDEO_EXTS for p in bdir.rglob("*"))
+        nested_videos = sorted(
+            p.relative_to(bdir).as_posix()
+            for p in bdir.rglob("*")
+            if p.is_file() and p.suffix.lower() in VIDEO_EXTS
+        )
         if has_images:
-            bundle_targets.append((bdir, has_videos))
-        elif has_videos:
-            bundle_targets.append((bdir, True))  # unsupported-video-only warning target (skipped below)
+            bundle_targets.append((bdir, nested_videos))
+        elif nested_videos:
+            bundle_video_only.append((bdir, nested_videos))
 
-    if not videos and not loose_images and not bundle_targets:
+    if not videos and not loose_images and not bundle_targets and not bundle_video_only:
         if args.input_type == "video":
             print(f"No videos found in {inputs_dir}")
         elif args.input_type == "image":
@@ -1516,11 +1521,11 @@ def main() -> None:
             print("Could not find 'ffmpeg' on PATH. Install ffmpeg or use --skip-prep with cached inputs.", file=sys.stderr)
             sys.exit(1)
 
-    needs_image_prompt = bool(loose_images) or any(bool(list_images(bdir, recursive=True)) for bdir, _ in bundle_targets)
+    needs_image_prompt = bool(loose_images) or bool(bundle_targets)
     if needs_image_prompt and not args.image_prompt_file.is_file():
         print(f"Missing image prompt file: {args.image_prompt_file}", file=sys.stderr)
         sys.exit(1)
-    if needs_image_prompt and not args.bundle_prompt_file.is_file() and bundle_targets:
+    if bundle_targets and not args.bundle_prompt_file.is_file():
         print(f"Missing bundle prompt file: {args.bundle_prompt_file}", file=sys.stderr)
         sys.exit(1)
 
@@ -1572,50 +1577,44 @@ def main() -> None:
             events_jsonl=args.events_jsonl,
         )
 
-    if bundle_targets:
-        image_instructions = args.image_prompt_file.read_text(encoding="utf-8")
-        bundle_instructions = args.bundle_prompt_file.read_text(encoding="utf-8")
+    if bundle_targets or bundle_video_only:
         main_reporter = Reporter(jsonl=args.events_jsonl)
-        for bdir, has_videos in bundle_targets:
-            has_images = bool(list_images(bdir, recursive=True))
-            nested_videos = sorted(
-                p.relative_to(bdir).as_posix()
-                for p in bdir.rglob("*")
-                if p.is_file() and p.suffix.lower() in VIDEO_EXTS
+        for bdir, nested_videos in bundle_video_only:
+            main_reporter.log(
+                f"[bundle] Skipping {bdir.name}: no images found (video files inside bundles are not supported in M2).",
+                event="bundle_unsupported_input",
+                kind="image_bundle",
+                bundle=bdir.name,
+                ignored_files=nested_videos,
             )
-            if not has_images:
-                main_reporter.log(
-                    f"[bundle] Skipping {bdir.name}: no images found (video files inside bundles are not supported in M2).",
-                    event="bundle_unsupported_input",
-                    kind="image_bundle",
-                    bundle=bdir.name,
-                    ignored_files=nested_videos,
+        if bundle_targets:
+            image_instructions = args.image_prompt_file.read_text(encoding="utf-8")
+            bundle_instructions = args.bundle_prompt_file.read_text(encoding="utf-8")
+            for bdir, nested_videos in bundle_targets:
+                if nested_videos:
+                    main_reporter.log(
+                        f"[bundle] {bdir.name}: ignoring {len(nested_videos)} video file(s) inside bundle (images-only bundles in M2).",
+                        event="bundle_unsupported_input",
+                        kind="image_bundle",
+                        bundle=bdir.name,
+                        ignored_files=nested_videos,
+                    )
+                run_bundle_job(
+                    bdir,
+                    bundle_name=bdir.name,
+                    work_root=args.work_dir,
+                    output_root=args.output_dir,
+                    image_instructions=image_instructions,
+                    bundle_instructions=bundle_instructions,
+                    output_language=args.output_language,
+                    model=args.model,
+                    attach=args.attach,
+                    max_width=args.max_width,
+                    hash_threshold=args.hash_threshold,
+                    max_retries=2,
+                    force_rechunk=args.force_rechunk,
+                    events_jsonl=args.events_jsonl,
                 )
-                continue
-            if has_videos and nested_videos:
-                main_reporter.log(
-                    f"[bundle] {bdir.name}: ignoring {len(nested_videos)} video file(s) inside bundle (images-only bundles in M2).",
-                    event="bundle_unsupported_input",
-                    kind="image_bundle",
-                    bundle=bdir.name,
-                    ignored_files=nested_videos,
-                )
-            run_bundle_job(
-                bdir,
-                bundle_name=bdir.name,
-                work_root=args.work_dir,
-                output_root=args.output_dir,
-                image_instructions=image_instructions,
-                bundle_instructions=bundle_instructions,
-                output_language=args.output_language,
-                model=args.model,
-                attach=args.attach,
-                max_width=args.max_width,
-                hash_threshold=args.hash_threshold,
-                max_retries=2,
-                force_rechunk=args.force_rechunk,
-                events_jsonl=args.events_jsonl,
-            )
 
 
 if __name__ == "__main__":

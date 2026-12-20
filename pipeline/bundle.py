@@ -524,6 +524,8 @@ def run_bundle_job(
             "bundle_dir": str(bundle_dir),
             "md_path": str(output_path),
             "work_dir": str(container_dir),
+            "bundle_json_path": str(bundle_json_path),
+            "trajectory_path": str(trajectory_path),
             "images": len(image_paths),
             "sources": len(kept),
             "items_pass1": len(pass1_items),

@@ -62,19 +62,32 @@ knowledge-hub/
 
 ---
 
-### Phase 2: Screenshot & Image Extraction + Subfolder Batch Bundling
-**Goal:** Extend the pipeline beyond video to process standalone screenshots and topic subfolders into clean, text-only Markdown notes—or unified multi-file bundles.
+### Phase 2: Screenshot & Image Extraction + Subfolder Batch Bundling (✅ Completed in M2)
+**Goal:** Extend the pipeline beyond video to process standalone screenshots and topic folders into clean, deduplicated Markdown notes and guides.
 
-* **Key Deliverables:**
-  * **Image / Screenshot Mode (`--input-type image` / auto-detect):**
-    * Perceptual hash (`pHash`) deduplication across screenshot sets to drop accidental double-captures.
-    * Multimodal vision extraction via OpenCode using anti-narration rules: extract actionable instructions, workflows, concepts, pitfalls, or comparisons rather than OCR-dumping UI chrome.
-    * Output clean, structured Markdown (`.md`) with YAML frontmatter (`source`, `captured_at`, `category`, `tags`).
-  * **Subfolder Batch Mode (`--batch-mode bundle` vs. `per-file`):**
-    * Two-pass synthesis for folders representing a single topic or study session:
-      1. *Pass 1 (Per-item extraction):* Extract normalized items from each screenshot or clip in the subfolder.
-      2. *Pass 2 (Coherence & deduplication pass):* Merge overlapping points across files, order logically (Concept → Process/Setup → Trade-offs/Pitfalls), and output either a single unified `.md` note or a single `.html` storyboard.
-* **Exit Criteria:** Dropping a folder of 10–20 screenshots or mixed clips produces one coherent, deduplicated Markdown guide (or HTML storyboard) with zero redundant sections.
+* **Delivered:**
+  * **Image / Screenshot Mode (`--inputs-dir`, `--input-type auto|video|image`):**
+    * Image discovery (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`), EXIF `DateTimeOriginal` → `captured_at` with file-mtime fallback, orientation-corrected/downscaled working copies (`--max-width`), perceptual-hash (`pHash`) deduplication of accidental duplicates.
+    * Multimodal vision extraction via OpenCode using `prompts/screenshot_final.md` with anti-narration/anti-OCR-chrome rules and a variable-length `items` list (simple images → 1 item; dense/composite images → multiple atomic items).
+    * Validation/normalization into `image_note` items (`pipeline/schema.py`), cached under `work/<stem>/items/<slug>/` (`result.json`, `meta.json`, `image.jpg`, raw attempts) with fingerprints covering prompt/language/model/image bytes/max-width.
+    * Clean per-image Markdown (`output/<image-stem>.md`) with YAML frontmatter (`source`, `captured_at`, `category`, optional `categories`, `tags`, `kind`, `schema_version`, `generated_by`).
+  * **Subfolder Batch Mode (`--batch-mode per-file|bundle`, default `per-file`):**
+    * Decisions locked in: each immediate subfolder of `--inputs-dir` is one bundle; loose top-level images remain individual notes; loose top-level videos keep the existing HTML storyboard flow; M2 bundles are images-only and Markdown-only (mixed clips and HTML bundles deferred).
+    * Two-pass synthesis:
+      1. *Pass 1:* per-image normalized items (reusing the same cache as standalone mode).
+      2. *Pass 2:* `prompts/bundle_final.md` merges overlapping points, keeps unique points, orders logically (Concept/Definition → Process/Workflow/Instructions → Comparison → Pitfalls → References/Diagrams), and requires valid `source_refs` against actual filenames. Unknown refs trigger repair retries; pass-2 output cached in `bundle_result.json` + `bundle_meta.json`.
+    * Output `output/<subfolder-name>.md` with frontmatter (`title`, `sources`, `categories`, `tags`, `kind: "bundle"`, `schema_version`, `generated_by`), category sections in logical order, merged items with source lines, plus `work/<bundle>/bundle.json`, `items_pass1.json`, `trajectory.json|md`.
+    * Video files inside bundle subfolders are ignored with logged `bundle_unsupported_input` warnings in M2.
+  * **Headless integration:** `--events-jsonl` image/bundle events; service requests/jobs `ImageJobRequest`/`run_image_job` + `BundleJobRequest`/`run_bundle_job`; `pipeline/SCHEMA.md` updated with `image_note` and bundle contracts; offline tests cover images, bundles, caches, cancellation, validation; CI updated.
+* **Exit Criteria:** Dropping a folder of screenshots/topic subfolders produces individual notes for loose images and one coherent, deduplicated Markdown guide per subfolder with zero redundant sections. (Mixed video+image bundles deferred post-M2.)
+
+---
+
+### Phase 2.5: Textual TUI v0.1 (Next)
+**Goal:** Add a thin Textual TUI on top of the existing `pipeline/service.py` + `pipeline/events.py` headless layer.
+
+* **Scope:** Run/New Job screens for video/image/bundle, job queue/status, live event log, open HTML/Markdown outputs, settings mirroring CLI flags, cancel active job via `cancel_event` (cached chunks/images/passes remain resumable). No pipeline logic inside the TUI.
+* **Later additions:** M3 adds Inbox/Wiki/Review screens; M4 adds memory/skill approval screens; local web UI comes after M3–M4.
 
 ---
 
@@ -114,6 +127,7 @@ knowledge-hub/
 | Milestone | Scope | Primary Outcome |
 | :--- | :--- | :--- |
 | **M1 ✅** | Card-merging update in `agent_final.md` + `build_storyboard.py` (completed, tagged v1.0.0) | Cleaner visual pacing on dense tutorials |
-| **M2** | Screenshot extraction + subfolder `--batch-mode bundle` (`md` / `html`) | Turn screenshot dumps into single coherent guides |
-| **M3** | `inbox/` watcher/runner + state tracking + Obsidian `[[wikilink]]` writer | Automated personal wiki with bidirectional storyboard links |
-| **M4** | Domain `CONTEXT.md` / `MEMORY.md` updater + staged skill generator | Cross-tool AI memory & reusable skills across all projects |
+| **M2 ✅** | Screenshot/image notes + subfolder `--batch-mode bundle` two-pass Markdown guides (images-only in M2) | Turn screenshot sets/topic folders into clean, deduplicated notes and guides |
+| **M2.5 (next)** | Textual TUI v0.1 over `pipeline/service.py` + `pipeline/events.py` | Local job runner/queue/log UI for video, image and bundle jobs |
+| **M3** | `inbox/` watcher/runner + state tracking + Obsidian `[[wikilink]]` writer + TUI Inbox/Wiki screens | Automated personal wiki with bidirectional storyboard links |
+| **M4** | Domain `CONTEXT.md` / `MEMORY.md` updater + staged skill generator + TUI review screens | Cross-tool AI memory & reusable skills across all projects |

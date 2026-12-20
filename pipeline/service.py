@@ -17,7 +17,10 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import build_storyboard as core
+from pipeline.bundle import run_bundle_job as run_bundle_pipeline
+from pipeline.errors import PipelineCancelled
 from pipeline.events import EventCallback, build_event, now_iso
+from pipeline.images import IMAGE_EXTS, make_image_record, process_image_file
 from pipeline.schema import NORMALIZED_SCHEMA_VERSION, NormalizedItem, normalized_item_from_moment, normalize_item
 
 JOBS_DIR_NAME = "_jobs"
@@ -84,12 +87,82 @@ class VideoJobRequest:
         }
 
 
+@dataclass
+class ImageJobRequest:
+    image_path: Path
+    work_root: Path = Path("work")
+    output_root: Path = Path("output")
+    base_instructions: str = ""
+    output_language: str = "en"
+    model: str | None = None
+    attach: str | None = None
+    max_width: int = 1280
+    max_retries: int = 2
+    force_rechunk: bool = False
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "image_path": str(self.image_path),
+            "image_stem": self.image_path.stem,
+            "work_root": str(self.work_root),
+            "output_root": str(self.output_root),
+            "output_language": self.output_language,
+            "force_rechunk": self.force_rechunk,
+            "model": self.model,
+        }
+
+
+@dataclass
+class BundleJobRequest:
+    bundle_dir: Path
+    bundle_name: str | None = None
+    work_root: Path = Path("work")
+    output_root: Path = Path("output")
+    image_instructions: str = ""
+    bundle_instructions: str = ""
+    output_language: str = "en"
+    model: str | None = None
+    attach: str | None = None
+    max_width: int = 1280
+    hash_threshold: int = 5
+    max_retries: int = 2
+    force_rechunk: bool = False
+
+    def resolved_name(self) -> str:
+        return self.bundle_name or self.bundle_dir.name
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "bundle_dir": str(self.bundle_dir),
+            "bundle_name": self.resolved_name(),
+            "work_root": str(self.work_root),
+            "output_root": str(self.output_root),
+            "output_language": self.output_language,
+            "hash_threshold": self.hash_threshold,
+            "force_rechunk": self.force_rechunk,
+            "model": self.model,
+        }
+
+
 def list_inputs(videos_dir: Path, extensions: Iterable[str] | None = None) -> list[Path]:
-    exts = {ext.lower() for ext in (extensions if extensions is not None else core.VIDEO_EXTS)}
+    exts = {ext.lower() for ext in (extensions if extensions is not None else (core.VIDEO_EXTS | IMAGE_EXTS))}
     root = Path(videos_dir)
     if not root.is_dir():
         return []
     return sorted(p for p in root.iterdir() if p.is_file() and p.suffix.lower() in exts)
+
+
+def list_bundle_dirs(inputs_dir: Path) -> list[Path]:
+    """Immediate subfolders containing at least one supported image."""
+    root = Path(inputs_dir)
+    if not root.is_dir():
+        return []
+    return sorted(
+        p for p in root.iterdir()
+        if p.is_dir() and not p.name.startswith(".") and any(
+            child.is_file() and child.suffix.lower() in IMAGE_EXTS for child in p.rglob("*")
+        )
+    )
 
 
 def list_prepared_work(work_root: Path) -> list[Path]:
@@ -171,6 +244,105 @@ def job_events(work_root: Path, job_id: str) -> list[dict[str, Any]]:
     return events
 
 
+def _run_tracked_job(
+    *,
+    work_root: Path,
+    job_id: str,
+    kind: str,
+    source_file: str,
+    source_stem: str,
+    request_summary: dict[str, Any],
+    emit: EventCallback | None,
+    cancel_event: threading.Event | None,
+    events_jsonl: bool,
+    run_fn: Any,
+) -> dict[str, Any]:
+    events_path = job_events_path(work_root, job_id)
+    events_path.parent.mkdir(parents=True, exist_ok=True)
+    events_path.write_text("", encoding="utf-8")
+
+    state: dict[str, Any] = {
+        "job_id": job_id,
+        "kind": kind,
+        "status": "queued",
+        "source_file": source_file,
+        "source_stem": source_stem,
+        "video_file": source_file,
+        "video_stem": source_stem,
+        "request": request_summary,
+        "created_at": now_iso(),
+        "started_at": None,
+        "finished_at": None,
+        "output_html": None,
+        "md_path": None,
+        "storyboard_path": None,
+        "trajectory_path": None,
+        "moments": None,
+        "items": None,
+        "error": None,
+    }
+    save_job_state(work_root, state)
+
+    def append_event(event: dict[str, Any]) -> None:
+        with events_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+        if emit is not None:
+            emit(event)
+
+    state["status"] = "running"
+    state["started_at"] = now_iso()
+    save_job_state(work_root, state)
+
+    try:
+        result = run_fn(append_event)
+    except PipelineCancelled as exc:
+        state.update(status="cancelled", finished_at=now_iso(), error=str(exc) or "Cancelled")
+        save_job_state(work_root, state)
+        cancelled_event = build_event("job_cancelled", job_id=job_id, status="cancelled", kind=kind, error=state["error"])
+        append_event(cancelled_event)
+        if events_jsonl:
+            print(json.dumps(cancelled_event, ensure_ascii=False), flush=True)
+        raise
+    except Exception as exc:
+        state.update(status="failed", finished_at=now_iso(), error=str(exc))
+        save_job_state(work_root, state)
+        failed_event = build_event("job_failed", job_id=job_id, status="failed", kind=kind, error=str(exc))
+        append_event(failed_event)
+        if events_jsonl:
+            print(json.dumps(failed_event, ensure_ascii=False), flush=True)
+        raise
+
+    trajectory_path = result.get("trajectory_path")
+    if not trajectory_path and result.get("work_dir"):
+        candidate = Path(result["work_dir"]) / "trajectory.json"
+        trajectory_path = str(candidate) if candidate.exists() else None
+    state.update(
+        status="completed",
+        finished_at=now_iso(),
+        output_html=result.get("html_path"),
+        md_path=result.get("md_path"),
+        storyboard_path=result.get("storyboard_path") or result.get("bundle_json_path"),
+        trajectory_path=trajectory_path,
+        moments=result.get("moments"),
+        items=result.get("items"),
+    )
+    save_job_state(work_root, state)
+    completed_event = build_event(
+        "job_completed",
+        job_id=job_id,
+        status="completed",
+        kind=kind,
+        output_html=state["output_html"],
+        md_path=state["md_path"],
+        moments=state["moments"],
+        items=state["items"],
+    )
+    append_event(completed_event)
+    if events_jsonl:
+        print(json.dumps(completed_event, ensure_ascii=False), flush=True)
+    return {**result, "job_id": job_id}
+
+
 def run_job(
     request: VideoJobRequest,
     *,
@@ -181,81 +353,27 @@ def run_job(
 ) -> dict[str, Any]:
     """Run one video job synchronously while persisting state/events under work/_jobs/."""
     job_id = job_id or new_job_id(request.video_path.stem)
-    events_path = job_events_path(request.work_root, job_id)
-    events_path.parent.mkdir(parents=True, exist_ok=True)
-    events_path.write_text("", encoding="utf-8")
 
-    state: dict[str, Any] = {
-        "job_id": job_id,
-        "status": "queued",
-        "video_file": str(request.video_path),
-        "video_stem": request.video_path.stem,
-        "request": request.summary(),
-        "created_at": now_iso(),
-        "started_at": None,
-        "finished_at": None,
-        "output_html": None,
-        "storyboard_path": None,
-        "trajectory_path": None,
-        "moments": None,
-        "error": None,
-    }
-    save_job_state(request.work_root, state)
-
-    def append_event(event: dict[str, Any]) -> None:
-        with events_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
-        if emit is not None:
-            emit(event)
-
-    state["status"] = "running"
-    state["started_at"] = now_iso()
-    save_job_state(request.work_root, state)
-
-    try:
-        result = core.process_video(
+    def run_fn(append_event: EventCallback) -> dict[str, Any]:
+        return core.process_video(
             **request.process_kwargs(),
             emit=append_event,
             cancel_event=cancel_event,
             events_jsonl=events_jsonl,
         )
-    except core.PipelineCancelled as exc:
-        state.update(status="cancelled", finished_at=now_iso(), error=str(exc) or "Cancelled")
-        save_job_state(request.work_root, state)
-        cancelled_event = build_event("job_cancelled", job_id=job_id, status="cancelled", error=state["error"])
-        append_event(cancelled_event)
-        if events_jsonl:
-            print(json.dumps(cancelled_event, ensure_ascii=False), flush=True)
-        raise
-    except Exception as exc:
-        state.update(status="failed", finished_at=now_iso(), error=str(exc))
-        save_job_state(request.work_root, state)
-        failed_event = build_event("job_failed", job_id=job_id, status="failed", error=str(exc))
-        append_event(failed_event)
-        if events_jsonl:
-            print(json.dumps(failed_event, ensure_ascii=False), flush=True)
-        raise
 
-    state.update(
-        status="completed",
-        finished_at=now_iso(),
-        output_html=result.get("html_path"),
-        storyboard_path=result.get("storyboard_path"),
-        trajectory_path=result.get("trajectory_path"),
-        moments=result.get("moments"),
-    )
-    save_job_state(request.work_root, state)
-    completed_event = build_event(
-        "job_completed",
+    return _run_tracked_job(
+        work_root=request.work_root,
         job_id=job_id,
-        status="completed",
-        output_html=state["output_html"],
-        moments=state["moments"],
+        kind="video_storyboard",
+        source_file=str(request.video_path),
+        source_stem=request.video_path.stem,
+        request_summary=request.summary(),
+        emit=emit,
+        cancel_event=cancel_event,
+        events_jsonl=events_jsonl,
+        run_fn=run_fn,
     )
-    append_event(completed_event)
-    if events_jsonl:
-        print(json.dumps(completed_event, ensure_ascii=False), flush=True)
-    return {**result, "job_id": job_id}
 
 
 def run_video(request: VideoJobRequest, **kwargs: Any) -> dict[str, Any]:
@@ -263,7 +381,98 @@ def run_video(request: VideoJobRequest, **kwargs: Any) -> dict[str, Any]:
     return run_job(request, **kwargs)
 
 
+def run_image_job(
+    request: ImageJobRequest,
+    *,
+    job_id: str | None = None,
+    emit: EventCallback | None = None,
+    cancel_event: threading.Event | None = None,
+    events_jsonl: bool = False,
+) -> dict[str, Any]:
+    """Run one standalone image job while persisting state/events under work/_jobs/."""
+    job_id = job_id or new_job_id(request.image_path.stem)
+
+    def run_fn(append_event: EventCallback) -> dict[str, Any]:
+        record = make_image_record(request.image_path)
+        return process_image_file(
+            record,
+            work_root=request.work_root,
+            output_root=request.output_root,
+            base_instructions=request.base_instructions,
+            output_language=request.output_language,
+            model=request.model,
+            attach=request.attach,
+            max_width=request.max_width,
+            max_retries=request.max_retries,
+            force_rechunk=request.force_rechunk,
+            emit=append_event,
+            events_jsonl=events_jsonl,
+            cancel_event=cancel_event,
+        )
+
+    return _run_tracked_job(
+        work_root=request.work_root,
+        job_id=job_id,
+        kind="image_note",
+        source_file=str(request.image_path),
+        source_stem=request.image_path.stem,
+        request_summary=request.summary(),
+        emit=emit,
+        cancel_event=cancel_event,
+        events_jsonl=events_jsonl,
+        run_fn=run_fn,
+    )
+
+
+def run_bundle_job(
+    request: BundleJobRequest,
+    *,
+    job_id: str | None = None,
+    emit: EventCallback | None = None,
+    cancel_event: threading.Event | None = None,
+    events_jsonl: bool = False,
+) -> dict[str, Any]:
+    """Run one image-folder bundle job while persisting state/events under work/_jobs/."""
+    name = request.resolved_name()
+    job_id = job_id or new_job_id(name)
+
+    def run_fn(append_event: EventCallback) -> dict[str, Any]:
+        return run_bundle_pipeline(
+            request.bundle_dir,
+            bundle_name=name,
+            work_root=request.work_root,
+            output_root=request.output_root,
+            image_instructions=request.image_instructions,
+            bundle_instructions=request.bundle_instructions,
+            output_language=request.output_language,
+            model=request.model,
+            attach=request.attach,
+            max_width=request.max_width,
+            hash_threshold=request.hash_threshold,
+            max_retries=request.max_retries,
+            force_rechunk=request.force_rechunk,
+            emit=append_event,
+            events_jsonl=events_jsonl,
+            cancel_event=cancel_event,
+        )
+
+    return _run_tracked_job(
+        work_root=request.work_root,
+        job_id=job_id,
+        kind="image_bundle",
+        source_file=str(request.bundle_dir),
+        source_stem=name,
+        request_summary=request.summary(),
+        emit=emit,
+        cancel_event=cancel_event,
+        events_jsonl=events_jsonl,
+        run_fn=run_fn,
+    )
+
+
 __all__ = [
+    "BundleJobRequest",
+    "ImageJobRequest",
     "JOBS_DIR_NAME",
     "NORMALIZED_SCHEMA_VERSION",
     "NormalizedItem",
@@ -273,6 +482,7 @@ __all__ = [
     "job_state_path",
     "job_status",
     "jobs_dir",
+    "list_bundle_dirs",
     "list_inputs",
     "list_jobs",
     "list_prepared_work",
@@ -280,6 +490,8 @@ __all__ = [
     "new_job_id",
     "normalize_item",
     "normalized_item_from_moment",
+    "run_bundle_job",
+    "run_image_job",
     "run_job",
     "run_video",
     "save_job_state",

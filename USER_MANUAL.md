@@ -1,22 +1,21 @@
-# Storyboard Generator — User Manual (v1.0)
+# Storyboard Generator — User Manual (v1.1)
 
 ## 1. Overview & Architecture
 
-The **Storyboard Generator** converts technical videos into clean, non-redundant two-column HTML storyboards alongside structured JSON and audit trajectory logs.
+The **Storyboard Generator** converts technical videos into clean, non-redundant two-column HTML storyboards **and** converts screenshots / topic screenshot folders into clean, deduplicated Markdown knowledge notes. Structured JSON and audit trajectory logs are written alongside every artifact.
 
 ### Hybrid Pipeline Division of Responsibilities
 
-* **Deterministic Python (`build_storyboard.py`):**
-  * Extracts mono 16 kHz WAV audio via `ffmpeg`.
-  * Samples candidate frames at a configurable FPS, downscales them, and deduplicates near-identical frames using perceptual hashing (`pHash`).
+* **Deterministic Python (`build_storyboard.py` + `pipeline/`):**
+  * Extracts mono 16 kHz WAV audio via `ffmpeg`, samples/downsamples frames, and deduplicates near-identical frames using perceptual hashing (`pHash`).
   * Transcribes spoken audio locally via `faster-whisper`.
   * Slices long videos into overlapping time windows when needed, caches each window with a prompt/language/model/input fingerprint, deduplicates boundary moments, validates schema/frame references, and renders final HTML and `trajectory.md` locally.
-* **Agentic Synthesis (`opencode run` + `prompts/agent_final.md`):**
-  * Filters out intros, outros, and off-topic filler.
-  * Selects substantive technical moments (`Concept`, `Definition`, `Process/Workflow`, `Instructions`, `Pitfall`, `Comparison`, `Reference/Bibliography`, `Diagram`).
-  * Matches frames with awareness of `+2s` to `+4s` visual-reveal lag after speech starts.
-  * Generalizes titles around underlying concepts/patterns (never specific example entities) and writes concise `speech_summary` takeaways with zero visual narration.
-  * Merges closely coupled beats that share a largely unchanged primary visual into one card with a generalized title, combined takeaway, optional `sub_points` bullets, a representative frame, and a timestamp range.
+  * For images: reads EXIF `DateTimeOriginal`/file mtime for `captured_at`, makes downscaled orientation-corrected working copies, dedupes near-identical screenshots with `pHash`, validates normalized `image_note` items, and renders Markdown frontmatter/notes.
+  * For image bundles: runs two passes (cached per-image extraction, then coherence merge) with cache fingerprints and deterministic validation of `source_refs`.
+* **Agentic Synthesis (`opencode run` + prompts):**
+  * `prompts/agent_final.md` (video): filters intros/outros/filler, selects substantive moments, matches frames with `+2s` to `+4s` visual-reveal lag awareness, generalizes titles, writes concise `speech_summary` takeaways with zero visual narration, and merges visual-coupled beats with optional `sub_points`/timestamp ranges.
+  * `prompts/screenshot_final.md` (images): extracts a variable-length `items` list (0, 1, or many) into normalized `image_note` items from each image, ignoring UI chrome and avoiding visual narration/OCR dumps. `captured_at`, `source`, `asset`, `language`, and schema fields are filled by Python.
+  * `prompts/bundle_final.md` (bundles): merges overlapping pass-1 items across images, orders them logically, keeps unique points, and requires real source filenames in `source_refs`.
 
 ### Generated HTML Output
 
@@ -27,6 +26,13 @@ The **Storyboard Generator** converts technical videos into clean, non-redundant
 * **Print / Save PDF** button with print-specific styles.
 * Localized interface and category labels when `--output-language es` is selected.
 
+### Generated Markdown Output (Screenshots & Bundles)
+
+* **Per-image note (`output/<image-stem>.md`)**: YAML frontmatter with `source`, `captured_at`, `category` (primary item category), optional `categories` when an image yields multiple categories, `tags`, `kind: "image_note"`, `schema_version`, `generated_by`. Body: note title, concise summary, optional bullet sub-points (one section per item when multiple items were extracted).
+* **Bundle guide (`output/<subfolder-name>.md`)**: frontmatter `title`, `sources`, `categories`, `tags`, `kind: "bundle"`, `schema_version`, `generated_by`. Body: title, overview, category sections in logical order (`Concept` → `Definition` → `Process/Workflow` → `Instructions` → `Comparison` → `Pitfall` → `Reference/Bibliography` → `Diagram`), merged items with `*Sources: ...*` lines.
+* `--output-language es` localizes prompts, note content, and bundle category headings (frontmatter keys/category enum values remain canonical English).
+* M2 bundles are images-only and Markdown-only; HTML bundle output is deferred. Loose top-level images/videos are always processed individually; video files inside bundle subfolders are ignored with a warning.
+
 ---
 
 ## 2. Workspace Directory Layout
@@ -35,30 +41,31 @@ The **Storyboard Generator** converts technical videos into clean, non-redundant
 video-storyboard-studio/
 ├── raw_sources/                 # Original downloaded videos (untouched archive)
 ├── videos/                      # Active input folder processed by build_storyboard.py
+├── screenshots/                 # Optional image/bundle input folder (topic subfolders = bundles)
 ├── excluded/                    # Files listed here are logged as ignored in trajectory
 ├── prompts/
-│   └── agent_final.md           # Production prompt rules for OpenCode JSON output
+│   ├── agent_final.md           # Video storyboard prompt
+│   ├── screenshot_final.md      # Screenshot/image note pass-1 prompt
+│   └── bundle_final.md          # Bundle pass-2 merge prompt
 ├── system-design/               # Design tokens, embedded font, component kit
-├── pipeline/                    # Headless core: events, job service, normalized schema
+├── pipeline/                    # Headless core: events, service, schema, images, bundle, markdown renderers
 ├── work/
-│   └── <video_stem>/
-│       ├── audio.wav            # Extracted 16kHz mono audio
-│       ├── transcript.json      # Timestamped Whisper segments
-│       ├── candidate_frames.json# Metadata for deduplicated candidate frames
-│       ├── frames/              # Deduplicated JPG frames referenced by HTML
-│       ├── chunks/              # Cached per-window JSON + .meta.json fingerprints
-│       ├── storyboard.json      # Validated structured storyboard output
-│       ├── trajectory.json      # Machine-readable decision & uncertainty log
-│       ├── trajectory.md        # Human-readable audit log
-│       └── raw_attempt_*.txt    # Raw OpenCode responses for debugging
+│   ├── <video_stem>/            # Video artifacts (audio, transcript, frames, chunks, storyboard, trajectory)
+│   ├── <image_stem>/            # Standalone image: items/<slug>/, items.json, trajectory.json/.md
+│   ├── <bundle_name>/           # Bundle: items/<slug>/, items_pass1.json, bundle.json, bundle_result.json, bundle_meta.json, trajectory.json/.md
+│   ├── _logs/                   # Dedupe/run logs (e.g., loose image dedupe)
+│   └── _jobs/                   # Service-layer job state (json) + event history (events.jsonl)
 ├── output/
-│   └── <video_stem>.html        # Final clean two-column interactive storyboard
+│   ├── <video_stem>.html        # Final clean two-column interactive storyboard
+│   ├── <image_stem>.md          # Clean per-image note with YAML frontmatter
+│   └── <subfolder-name>.md      # Clean merged bundle guide
 ├── build_storyboard.py          # Main end-to-end hybrid pipeline script
 ├── serve_opencode.ps1           # Helper to run persistent local OpenCode server
 ├── grade_helper.py              # Evaluation grading CLI helper
 ├── prep_inputs.py               # Shared preprocessing utility (audio/frames/transcript)
 ├── run_agent.py                 # Legacy direct-write OpenCode agent runner
 ├── tests/                       # Offline unit/integration tests
+├── pipeline/SCHEMA.md           # Normalized item + bundle document contract
 └── requirements.txt             # Python dependencies
 ```
 
@@ -200,17 +207,75 @@ The offline test suite needs no ffmpeg, Whisper model, or OpenCode server:
 python -m unittest discover -v
 ```
 
+### Scenario G: Screenshot / Image Notes (Per-File Mode)
+
+Input folder with images (top-level loose images and images inside subfolders processed individually in `per-file` mode; nested images use flattened output names like `folder__image.md`):
+
+```powershell
+python build_storyboard.py `
+  --inputs-dir .\screenshots `
+  --input-type image `
+  --output-language en `
+  --hash-threshold 5 `
+  --max-width 1280 `
+  --attach "http://127.0.0.1:4096"
+```
+
+Behavior:
+- pHash dedupe drops accidental duplicate screenshots before extraction (dedupe log at `work\_logs\image_dedupe.json` when duplicates exist).
+- Each image gets a working copy `work\<image_stem>\items\<slug>\image.jpg` (orientation-corrected, downscaled to `--max-width`), normalized items (`result.json`), cache metadata (`meta.json`), raw attempts, `work\<image_stem>\items.json`, `work\<image_stem>\trajectory.json|md`, and `output\<image_stem>.md`.
+- EXIF `DateTimeOriginal`/file mtime becomes frontmatter `captured_at`; `source` is the relative filename in `--inputs-dir`.
+- Image output is Markdown only in M2. `--skip-prep` applies to video prep only; image pass-1 caches are always reused when fingerprints match.
+
+### Scenario H: Topic Folder Bundles (`--batch-mode bundle`)
+
+Folder layout:
+
+```text
+screenshots/
+├── loose-shot.png          # loose top-level image -> own note: output\loose-shot.md
+├── topic-a/                # immediate subfolder -> bundle: output\topic-a.md
+│   ├── 01.png
+│   ├── 02.png
+│   └── nested/03.png       # collected recursively into topic-a
+└── topic-b/                # bundle: output\topic-b.md
+    └── ...
+```
+
+Run:
+
+```powershell
+python build_storyboard.py `
+  --inputs-dir .\screenshots `
+  --input-type image `
+  --batch-mode bundle `
+  --hash-threshold 5 `
+  --output-language es `
+  --attach "http://127.0.0.1:4096"
+```
+
+Two-pass behavior:
+1. **Pass 1** extracts cached normalized items per image inside each bundle subfolder (same `work\<bundle>\items\<slug>\` cache as standalone mode). Duplicate images via pHash are skipped and recorded in `trajectory.json` and events; loose top-level images are not merged into bundles and remain individual notes.
+2. **Pass 2** sends pass-1 items to `prompts\bundle_final.md` to merge overlaps, drop redundancy, order items logically, and validate every `source_refs` entry against real source filenames (unknown refs trigger a repair retry). Results are cached in `work\<bundle>\bundle_result.json` + `bundle_meta.json` (fingerprint includes bundle prompt hash, language, model, pass-1 items, sources, bundle name).
+3. Output: `output\<bundle-name>.md`; canonical merged JSON in `work\<bundle>\bundle.json`, pass-1 aggregate in `items_pass1.json`, and audit logs in `trajectory.json|md`.
+4. **M2 scope:** image bundles only. Video files inside bundle subfolders are ignored with a logged warning; loose top-level videos still use the existing storyboard pipeline. HTML bundle output is deferred.
+
 ---
 
 ## 5. CLI Reference (`build_storyboard.py`)
 
 | Flag | Default | Purpose |
 | :--- | :--- | :--- |
-| `--videos-dir` | `videos` | Directory containing input video files |
-| `--excluded-dir` | `excluded` | Directory of ignored files recorded in trajectory logs |
-| `--work-dir` | `work` | Working directory for audio, frames, transcripts, chunks, JSONs |
-| `--output-dir` | `output` | Output directory for rendered `.html` storyboards |
-| `--prompt-file` | `prompts/agent_final.md` | Prompt instruction file passed to OpenCode |
+| `--inputs-dir` / `--videos-dir` | `videos` | Directory containing input videos and/or images |
+| `--input-type` | `auto` | Input kind: `auto` (detect from extensions), `video`, or `image` |
+| `--batch-mode` | `per-file` | `per-file`: every image processed individually (recursive). `bundle`: each immediate subfolder is one image bundle; loose top-level files stay individual |
+| `--output-format` | `auto` | `auto` (video → HTML, image/bundle → Markdown) or `md` (image/bundle only in M2) |
+| `--excluded-dir` | `excluded` | Directory of ignored files recorded in video trajectory logs |
+| `--work-dir` | `work` | Working directory for audio, frames, transcripts, chunks, image/bundle caches, JSONs |
+| `--output-dir` | `output` | Output directory for rendered `.html` storyboards and `.md` notes/bundles |
+| `--prompt-file` | `prompts/agent_final.md` | Video storyboard prompt instruction file |
+| `--image-prompt-file` | `prompts/screenshot_final.md` | Screenshot/image extraction prompt (bundle pass 1 too) |
+| `--bundle-prompt-file` | `prompts/bundle_final.md` | Bundle pass-2 coherence/merge prompt |
 | `--whisper-model` | `base` | `faster-whisper` model size (`tiny`, `base`, `small`, `medium`, `large-v3`) |
 | `--device` | `cpu` | Inference device for Whisper (`cpu` or `cuda`) |
 | `--sample-fps` | `1.0` | Frame extraction rate before `pHash` deduplication |
@@ -221,10 +286,10 @@ python -m unittest discover -v
 | `--chunk-seconds` | `600.0` | Window size (`10 min`) per chunk |
 | `--chunk-overlap-seconds` | `20.0` | Overlap between consecutive windows to catch boundary concepts |
 | `--output-language` / `--language` | `en` | Output language for storyboard text and HTML labels: `en` or `es` |
-| `--force-rechunk` | `False` | Ignore cached chunk JSON/meta and regenerate every window |
+| `--force-rechunk` | `False` | Ignore cached video chunks, image pass-1 results, and bundle pass-2 results |
 | `--model` | `None` | Optional OpenCode model override |
 | `--attach` / `--server` | `None` | URL of running `opencode serve` instance (e.g., `http://127.0.0.1:4096`) |
-| `--skip-prep` | `False` | Reuse existing `transcript.json` and `candidate_frames.json` |
+| `--skip-prep` | `False` | Reuse existing `transcript.json` and `candidate_frames.json` (video only) |
 | `--events-jsonl` | `False` | Emit structured progress events as JSON lines on stdout (human logs suppressed) |
 
 ---
@@ -233,9 +298,9 @@ python -m unittest discover -v
 
 For UI integrations (future Textual TUI / local web UI), the same pipeline is available without parsing human log text:
 
-* **`--events-jsonl`** prints one JSON object per line on stdout with `event`, `ts`, and fields such as `video_file`, `chunk`, `attempt`, `moments`, `html_path`, `error`. Lifecycle events include `run_started`, `prep_reused`/`prep_started`/`prep_completed`, `single_shot_attempt`/`single_shot_completed`/`single_shot_failed`, `chunk_plan`, `chunk_reused`/`chunk_cache_stale`/`chunk_attempt`/`chunk_attempt_failed`/`chunk_completed`, `fallback_to_chunking`, `artifacts_written`, `run_completed`, `run_cancelled`, and `run_failed`.
-* **`pipeline/service.py`** exposes `VideoJobRequest`, `run_job`/`run_video`, `list_inputs`, `list_prepared_work`, `job_status`, `list_jobs`, `job_events`, and `cancel_event` support (threading.Event, checked between chunks/attempts; completed chunk caches remain resumable). Job state is stored in `work/_jobs/<job_id>.json` and event history in `work/_jobs/<job_id>.events.jsonl`.
-* **`pipeline/schema.py`** defines the versioned normalized item contract shared by video moments and future image/screenshot notes (`kind`, `source`, `summary`, `sub_points`, `timestamp`, `seconds`, `captured_at`, `asset`, `language`, `tags`, ...). See `pipeline/SCHEMA.md`.
+* **`--events-jsonl`** prints one JSON object per line on stdout with `event`, `ts`, and fields such as `kind`, `video_file`/`source`/`bundle`, `chunk`, `attempt`, `items`, `moments`, `html_path`/`md_path`, `error`. Video lifecycle events include `run_started`, `prep_reused`/`prep_started`/`prep_completed`, `single_shot_attempt`/`single_shot_completed`/`single_shot_failed`, `chunk_plan`, `chunk_reused`/`chunk_cache_stale`/`chunk_attempt`/`chunk_attempt_failed`/`chunk_completed`, `fallback_to_chunking`, `artifacts_written`, `run_completed`, `run_cancelled`, and `run_failed`. Image/bundle flows add `image_prepare_started`/`image_prepare_completed`, `image_extraction_attempt`/`image_extraction_completed`/`image_extraction_failed`, `image_reused`/`image_cache_stale`/`image_cache_invalid`, `image_duplicate_skipped`, `bundle_plan`, `bundle_pass1_item_done`/`bundle_pass1_completed`, `bundle_pass2_attempt`/`bundle_pass2_completed`/`bundle_pass2_failed`, `bundle_reused`/`bundle_cache_stale`, `bundle_no_items`, `bundle_unsupported_input`, plus the common `artifacts_written`/`run_completed`/`run_cancelled`/`run_failed`.
+* **`pipeline/service.py`** exposes `VideoJobRequest` (`run_job`/`run_video`), `ImageJobRequest` (`run_image_job`), `BundleJobRequest` (`run_bundle_job`), `list_inputs`, `list_bundle_dirs`, `list_prepared_work`, `job_status`, `list_jobs`, `job_events`, and `cancel_event` support (threading.Event, checked between chunks/images/passes; completed caches remain resumable). Job state is stored in `work/_jobs/<job_id>.json` and event history in `work/_jobs/<job_id>.events.jsonl`. Returned results include `job_id` and output paths (`html_path` or `md_path`, `bundle_json_path`, `trajectory_path`).
+* **`pipeline/schema.py`** defines the versioned normalized item contract shared by video moments and `image_note` items (`kind`, `source`, `summary`, `sub_points`, `timestamp`, `seconds`, `captured_at`, `asset`, `language`, `tags`, ...) plus the bundle document contract (`BUNDLE_ITEM_FIELDS`/`BUNDLE_DOCUMENT_FIELDS`). See `pipeline/SCHEMA.md`.
 
 ---
 
@@ -246,4 +311,8 @@ For UI integrations (future Textual TUI / local web UI), the same pipeline is av
 * **`UnauthorizedError: Authentication required` with `--attach`:** Export `$env:OPENCODE_PASSWORD` in the same PowerShell session before running `build_storyboard.py`, or omit `--attach` to run standalone.
 * **Too many or too few candidate frames:** Inspect `work\<stem>\candidate_frames.json`. Increase `--hash-threshold` (e.g., `7`–`9`) or lower `--sample-fps` (e.g., `0.5`) if near-duplicate frames flood the folder; lower `--hash-threshold` (`3`–`4`) if fast slide transitions are missed.
 * **Chunk cache confusion:** Check `work\<stem>\chunks\*.meta.json` for the fingerprint, language, model, and window each chunk was generated with. Use `--force-rechunk` to rebuild from scratch.
+* **Image extraction / bundle cache confusion:** Per-image caches live in `work\<stem-or-bundle>\items\<slug>\meta.json`; bundle pass-2 cache lives in `work\<bundle>\bundle_meta.json`. Fingerprints cover prompt, language, model, image bytes, `--max-width` (images), and bundle pass-1 items/sources (pass 2). Use `--force-rechunk` to ignore matching caches.
+* **`Missing image prompt file` or `Missing bundle prompt file`:** Image/bundle extraction uses `--image-prompt-file` (`prompts\screenshot_final.md`) and `--bundle-prompt-file` (`prompts\bundle_final.md`) — separate from the video `--prompt-file` (`prompts\agent_final.md`).
+* **Bundle warnings about video files:** M2 bundles are images-only. Video files inside bundle subfolders are skipped with an `bundle_unsupported_input` event/warning; loose top-level videos still process normally as HTML storyboards.
+* **Image with multiple takeaways:** A dense screenshot may produce multiple `items`; the per-image Markdown renders one `##` section per item and adds `categories:` frontmatter when categories differ. Empty `items` lists are allowed and produce a minimal note.
 * **Paths with special characters / line continuation in PowerShell:** Use the backtick `` ` `` only at the end of a line as a line-continuation character, and quote URLs such as `--attach "http://127.0.0.1:4096"`.

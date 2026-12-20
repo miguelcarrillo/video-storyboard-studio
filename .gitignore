@@ -18,3 +18,4 @@ processed/
 sessions.md
 .env
 *.log
+events.jsonl

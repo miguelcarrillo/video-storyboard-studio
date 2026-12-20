@@ -26,8 +26,30 @@ The canonical contract between extraction (video moments now; screenshot/image n
 | `language` | `str` | `en` or `es`; unknown values normalize to `en`. |
 | `tags` | `list[str]` | Freeform tags for wiki routing/linking. |
 
+## Image notes (M2)
+
+- Standalone image extraction emits `kind: "image_note"` normalized items. An image may yield zero, one, or multiple items (`items` list) depending on complexity.
+- Frontmatter in `output/<image>.md` uses the canonical `source`, `captured_at`, `category` (primary item category), optional `categories` when multiple, and `tags`, plus `kind`, `schema_version`, and `generated_by`.
+- Pass-1 results are cached under `work/<image>/items/<slug>/` (`result.json`, `meta.json`, `image.jpg`, raw attempts).
+
+## Bundle document (M2)
+
+A topic folder bundle (`--batch-mode bundle`) emits a merged Markdown document with YAML frontmatter (`title`, `sources`, `categories`, `tags`, `kind: "bundle"`, `schema_version`, `generated_by`). Its canonical JSON (`work/<bundle>/bundle.json`) follows `BUNDLE_DOCUMENT_FIELDS`; each merged item follows `BUNDLE_ITEM_FIELDS`:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `category` | `str` | Canonical English category. |
+| `title` | `str` | Generalized merged heading. |
+| `summary` | `str` | Concise combined takeaway. |
+| `sub_points` | `list[str]` | Optional bullets. |
+| `tags` | `list[str]` | Lowercase keywords. |
+| `source_refs` | `list[str]` | Required non-empty list of real source filenames from the bundle. |
+| `selection_rationale` | `str` | Audit note; not rendered in Markdown. |
+
+`bundle` documents also store `sources` (kept source files after pHash dedupe) and `bundle_name`; `pipeline/bundle.py::validate_bundle_response` rejects unknown `source_refs` and missing schema fields.
+
 ## Notes
 
-- Serialization is UTF-8 JSON; key order follows `NORMALIZED_ITEM_FIELDS`.
+- Serialization is UTF-8 JSON; key order for normalized items follows `NORMALIZED_ITEM_FIELDS`.
 - Existing `storyboard.json` v1 remains unchanged for backwards compatibility; consumers can adapt moments with `normalized_item_from_moment`.
-- M2 image extraction should emit `kind: "image_note"` with `source`, `summary`, `captured_at`, `asset`, and `tags`; M2 batch pass 2 / M3 wiki synthesis should consume only normalized items.
+- M2 image extraction emits `kind: "image_note"` items; bundle pass 2 consumes pass-1 normalized items and produces a bundle document; M3 wiki synthesis should consume normalized items / bundle documents.

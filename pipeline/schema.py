@@ -48,6 +48,26 @@ NORMALIZED_ITEM_FIELDS = (
 
 REQUIRED_FIELDS = ("schema_version", "kind", "source", "category", "title", "summary")
 
+# Bundle document contract produced by M2 pass-2 synthesis (pipeline/bundle.py).
+BUNDLE_ITEM_FIELDS = (
+    "category",
+    "title",
+    "summary",
+    "sub_points",
+    "tags",
+    "source_refs",
+    "selection_rationale",
+)
+
+BUNDLE_DOCUMENT_FIELDS = (
+    "title",
+    "overall_summary",
+    "tags",
+    "items",
+    "sources",
+    "bundle_name",
+)
+
 
 class NormalizedItem(TypedDict):
     schema_version: int
