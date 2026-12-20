@@ -468,9 +468,10 @@ def process_image_file(
     emit: EventCallback | None = None,
     events_jsonl: bool = False,
     cancel_event: threading.Event | None = None,
+    quiet: bool = False,
 ) -> dict[str, Any]:
     """Process one standalone image into a Markdown note + work artifacts."""
-    reporter = reporter or Reporter(emit=emit, jsonl=events_jsonl)
+    reporter = reporter or Reporter(emit=emit, jsonl=events_jsonl, quiet=quiet)
     started_at = datetime.now()
     source = str(record["source"])
     stem = output_stem_for_source(source)
@@ -636,9 +637,10 @@ def run_image_inputs(
     emit: EventCallback | None = None,
     events_jsonl: bool = False,
     cancel_event: threading.Event | None = None,
+    quiet: bool = False,
 ) -> list[dict[str, Any]]:
     """Process a set of loose images individually, deduping accidental pHash duplicates first."""
-    reporter = Reporter(emit=emit, jsonl=events_jsonl)
+    reporter = Reporter(emit=emit, jsonl=events_jsonl, quiet=quiet)
     records = [make_image_record(path, source_root) for path in image_paths]
     check_cancelled(cancel_event, "before image discovery")
     kept, duplicates = dedupe_image_records(records, hash_threshold)
@@ -678,6 +680,7 @@ def run_image_inputs(
                 emit=emit,
                 events_jsonl=events_jsonl,
                 cancel_event=cancel_event,
+                quiet=quiet,
             )
         )
     return results

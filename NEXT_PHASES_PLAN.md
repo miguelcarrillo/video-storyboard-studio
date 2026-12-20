@@ -83,10 +83,14 @@ knowledge-hub/
 
 ---
 
-### Phase 2.5: Textual TUI v0.1 (Next)
+### Phase 2.5: Textual TUI v0.1 (✅ Completed)
 **Goal:** Add a thin Textual TUI on top of the existing `pipeline/service.py` + `pipeline/events.py` headless layer.
 
-* **Scope:** Run/New Job screens for video/image/bundle, job queue/status, live event log, open HTML/Markdown outputs, settings mirroring CLI flags, cancel active job via `cancel_event` (cached chunks/images/passes remain resumable). No pipeline logic inside the TUI.
+* **Delivered:**
+  * `python -m pipeline tui` (`pipeline/tui.py` + `pipeline/__main__.py`) built on Textual 8.2.8.
+  * Tabs: **Run** (video / single image note / image bundle folder → add to queue), **Jobs** (queue table, active progress bar, cancel active job via `cancel_event`, open selected output, refresh from persisted `work/_jobs/` history), **Events** (live structured event log), **Outputs** (HTML/Markdown browser + open in default app), **Settings** (all main CLI flags/paths/prompts).
+  * TUI builds `VideoJobRequest` / `ImageJobRequest` / `BundleJobRequest` and calls the service layer with `quiet=True`; no pipeline logic lives in the TUI. Background worker processes jobs sequentially; cancellation leaves caches resumable.
+  * `Reporter`/service gained `quiet` mode (suppresses stdout while still delivering callbacks/JSONL events); headless pilot tests cover mounting, request building, queueing/completion, cancel-and-continue, persisted jobs, outputs/open actions, event log, and CLI usage.
 * **Later additions:** M3 adds Inbox/Wiki/Review screens; M4 adds memory/skill approval screens; local web UI comes after M3–M4.
 
 ---
@@ -128,6 +132,6 @@ knowledge-hub/
 | :--- | :--- | :--- |
 | **M1 ✅** | Card-merging update in `agent_final.md` + `build_storyboard.py` (completed, tagged v1.0.0) | Cleaner visual pacing on dense tutorials |
 | **M2 ✅** | Screenshot/image notes + subfolder `--batch-mode bundle` two-pass Markdown guides (images-only in M2) | Turn screenshot sets/topic folders into clean, deduplicated notes and guides |
-| **M2.5 (next)** | Textual TUI v0.1 over `pipeline/service.py` + `pipeline/events.py` | Local job runner/queue/log UI for video, image and bundle jobs |
-| **M3** | `inbox/` watcher/runner + state tracking + Obsidian `[[wikilink]]` writer + TUI Inbox/Wiki screens | Automated personal wiki with bidirectional storyboard links |
+| **M2.5 ✅** | Textual TUI v0.1 over `pipeline/service.py` + `pipeline/events.py` | Local job runner/queue/log UI for video, image and bundle jobs |
+| **M3 (next)** | `inbox/` watcher/runner + state tracking + Obsidian `[[wikilink]]` writer + TUI Inbox/Wiki screens | Automated personal wiki with bidirectional storyboard links |
 | **M4** | Domain `CONTEXT.md` / `MEMORY.md` updater + staged skill generator + TUI review screens | Cross-tool AI memory & reusable skills across all projects |

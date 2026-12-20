@@ -30,19 +30,20 @@ class Reporter:
       structured events are also delivered to the callback.
     """
 
-    def __init__(self, emit: EventCallback | None = None, jsonl: bool = False):
+    def __init__(self, emit: EventCallback | None = None, jsonl: bool = False, quiet: bool = False):
         self._emit = emit
         self.jsonl = jsonl
+        self.quiet = quiet
 
     def _dispatch(self, payload: dict[str, Any]) -> None:
-        if self.jsonl:
+        if self.jsonl and not self.quiet:
             print(json.dumps(payload, ensure_ascii=False), flush=True)
         if self._emit is not None:
             self._emit(payload)
 
     def log(self, message: str, *, event: str = "log", **fields: Any) -> None:
         payload = build_event(event, message=message, **fields)
-        if not self.jsonl:
+        if not self.jsonl and not self.quiet:
             print(message, flush=True)
         self._dispatch(payload)
 

@@ -50,7 +50,7 @@ video-storyboard-studio/
 │   ├── screenshot_final.md      # Screenshot/image note pass-1 prompt
 │   └── bundle_final.md          # Bundle pass-2 merge prompt
 ├── system-design/               # Design tokens, embedded font, component kit
-├── pipeline/                    # Headless core: events, service, schema, images, bundle, markdown renderers
+├── pipeline/                    # Headless core: events, service, schema, images, bundle, naming, markdown renderers, tui.py
 ├── work/
 │   ├── <video_stem>/            # Video artifacts (audio, transcript, frames, chunks, storyboard, trajectory)
 │   ├── <image_stem>/            # Standalone image: items/<slug>/, items.json, trajectory.json/.md
@@ -204,11 +204,31 @@ The grader displays each card's timestamp/range, category, title, summary, sub-p
 
 ### Scenario F: Running Tests Offline
 
-The offline test suite needs no ffmpeg, Whisper model, or OpenCode server:
+The offline test suite needs no ffmpeg, Whisper model, or OpenCode server (includes Textual headless pilot tests):
 
 ```powershell
 python -m unittest discover -v
 ```
+
+### Scenario F2: Textual TUI v0.1 (`python -m pipeline tui`)
+
+For point-and-click/local terminal operation, launch the Textual TUI from an activated venv (or use `.\.venv\Scripts\python.exe -m pipeline tui`):
+
+```powershell
+python -m pipeline tui
+```
+
+Tabs:
+- **Run** — choose `Video storyboard`, `Single image note`, or `Image bundle folder`, enter the input path, and click **Add to Queue**. Jobs are processed sequentially on a background worker, using the Settings tab's values.
+- **Jobs** — live queue table (Job ID, Type, Source, Status, Progress, Output), active-job progress bar, **Cancel Active Job** (sets the job's `cancel_event`; completed chunks/images/passes remain cached for resume), **Open Selected Output**, and **Refresh Jobs** (reloads persisted `work\_jobs\*.json` history).
+- **Events** — live structured event log for queued/active jobs; **Clear Event Log**.
+- **Outputs** — HTML/Markdown files under the current output directory; **Refresh Outputs** and **Open Selected Output** (opens with the OS default app).
+- **Settings** — mirrors the CLI flags: work/output/excluded dirs; video/image/bundle prompt files; output language; model override; OpenCode server URL; max width; pHash threshold; max retries; force rechunk; filename mode + slug max length; Whisper model/device; sample FPS; chunk mode/threshold/seconds/overlap; skip prep. **Apply & Refresh Tables** reloads job/output tables from the configured directories.
+
+Notes:
+- The TUI only builds `VideoJobRequest` / `ImageJobRequest` / `BundleJobRequest` objects and calls the service layer with `quiet=True` (so pipeline log lines never corrupt the Textual screen). Job state and event streams are persisted in `work\_jobs\<job_id>.json` and `.events.jsonl`.
+- `Ctrl+Q` quits. If the app closes while a job is active, its `cancel_event` is set; caches make the next run resumable.
+- TUI v0.1 does not include Inbox/Wiki screens yet; those arrive with M3.
 
 ### Scenario G: Screenshot / Image Notes (Per-File Mode)
 
@@ -306,7 +326,7 @@ Two-pass behavior:
 For UI integrations (future Textual TUI / local web UI), the same pipeline is available without parsing human log text:
 
 * **`--events-jsonl`** prints one JSON object per line on stdout with `event`, `ts`, and fields such as `kind`, `video_file`/`source`/`bundle`, `chunk`, `attempt`, `items`, `moments`, `html_path`/`md_path`, `error`. Video lifecycle events include `run_started`, `prep_reused`/`prep_started`/`prep_completed`, `single_shot_attempt`/`single_shot_completed`/`single_shot_failed`, `chunk_plan`, `chunk_reused`/`chunk_cache_stale`/`chunk_attempt`/`chunk_attempt_failed`/`chunk_completed`, `fallback_to_chunking`, `artifacts_written`, `run_completed`, `run_cancelled`, and `run_failed`. Image/bundle flows add `image_prepare_started`/`image_prepare_completed`, `image_extraction_attempt`/`image_extraction_completed`/`image_extraction_failed`, `image_reused`/`image_cache_stale`/`image_cache_invalid`, `image_duplicate_skipped`, `bundle_plan`, `bundle_pass1_item_done`/`bundle_pass1_completed`, `bundle_pass2_attempt`/`bundle_pass2_completed`/`bundle_pass2_failed`, `bundle_reused`/`bundle_cache_stale`, `bundle_no_items`, `bundle_unsupported_input`, plus the common `artifacts_written`/`run_completed`/`run_cancelled`/`run_failed`.
-* **`pipeline/service.py`** exposes `VideoJobRequest` (`run_job`/`run_video`), `ImageJobRequest` (`run_image_job`), `BundleJobRequest` (`run_bundle_job`), `list_inputs`, `list_bundle_dirs`, `list_prepared_work`, `job_status`, `list_jobs`, `job_events`, and `cancel_event` support (threading.Event, checked between chunks/images/passes; completed caches remain resumable). Job state is stored in `work/_jobs/<job_id>.json` and event history in `work/_jobs/<job_id>.events.jsonl`. Returned results include `job_id` and output paths (`html_path` or `md_path`, `bundle_json_path`, `trajectory_path`).
+* **`pipeline/service.py`** exposes `VideoJobRequest` (`run_job`/`run_video`), `ImageJobRequest` (`run_image_job`), `BundleJobRequest` (`run_bundle_job`), `list_inputs`, `list_bundle_dirs`, `list_prepared_work`, `job_status`, `list_jobs`, `job_events`, and `cancel_event` support (threading.Event, checked between chunks/images/passes; completed caches remain resumable). Job state is stored in `work/_jobs/<job_id>.json` and event history in `work/_jobs/<job_id>.events.jsonl`. Returned results include `job_id` and output paths (`html_path` or `md_path`, `bundle_json_path`, `trajectory_path`). Service runners accept `quiet=True` to suppress human/JSONL stdout while still delivering events to `emit` callbacks (used by the TUI).
 * **`pipeline/schema.py`** defines the versioned normalized item contract shared by video moments and `image_note` items (`kind`, `source`, `summary`, `sub_points`, `timestamp`, `seconds`, `captured_at`, `asset`, `language`, `tags`, ...) plus the bundle document contract (`BUNDLE_ITEM_FIELDS`/`BUNDLE_DOCUMENT_FIELDS`). See `pipeline/SCHEMA.md`.
 
 ---

@@ -130,6 +130,25 @@ class ReporterTests(unittest.TestCase):
         self.assertTrue(all("ts" in line for line in lines))
         self.assertEqual(captured, lines)
 
+    def test_reporter_quiet_mode_suppresses_stdout_only(self):
+        captured = []
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            reporter = Reporter(emit=captured.append, jsonl=True, quiet=True)
+            reporter.event("step", value=1)
+            reporter.log("human line", event="log")
+        self.assertEqual(buf.getvalue(), "")
+        self.assertEqual([event["event"] for event in captured], ["step", "log"])
+
+        captured2 = []
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            reporter2 = Reporter(emit=captured2.append, quiet=True)
+            reporter2.log("human line", event="log")
+            reporter2.event("silent", x=1)
+        self.assertEqual(buf2.getvalue(), "")
+        self.assertEqual([event["event"] for event in captured2], ["log", "silent"])
+
     def test_reporter_human_mode_prints_logs_not_events(self):
         captured = []
         reporter = Reporter(emit=captured.append)

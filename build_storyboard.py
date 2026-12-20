@@ -1216,8 +1216,9 @@ def process_video(
     emit: EventCallback | None = None,
     cancel_event: threading.Event | None = None,
     events_jsonl: bool = False,
+    quiet: bool = False,
 ) -> dict[str, Any]:
-    reporter = Reporter(emit=emit, jsonl=events_jsonl)
+    reporter = Reporter(emit=emit, jsonl=events_jsonl, quiet=quiet)
     started_at = datetime.now()
     stem = video_path.stem
     language = output_language if output_language in SUPPORTED_LANGUAGES else "en"

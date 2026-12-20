@@ -50,6 +50,7 @@ The same pipeline also works on **screenshots** (one clean Markdown note per ima
 - **Screenshot/image notes** — pHash-deduped screenshots are analyzed with vision via OpenCode (`prompts/screenshot_final.md`) into normalized `image_note` items: a simple image usually yields one item, while a dense/composite image can yield multiple atomic items. Each image gets a clean Markdown note with YAML frontmatter (`source`, `captured_at` from EXIF/mtime, `category`, `tags`) and zero visual narration.
 - **Two-pass image bundle guides** — in `--batch-mode bundle`, each immediate subfolder of `--inputs-dir` becomes one topic bundle: pass 1 extracts cached per-image items, pass 2 merges overlapping points, enforces logical ordering (Concept → Process/Workflow → Comparison → Pitfalls → References/Diagrams), validates `source_refs` against real filenames, and renders one coherent Markdown guide. Loose images in the top-level folder remain individual notes.
 - **Content-based output filenames** — image notes and bundle guides default to an ASCII slug of the generated title (e.g. `IMG_8126_cropped.md` → `rol-del-design-engineer-puente-entre-diseno-y-desarrollo.md`), with `--filename-mode source` for original stems and `--slug-max-length` to cap length. Video HTML output remains source-stem based. Collisions get deterministic `-2`, `-3` suffixes via `work/_outputs.json`; renamed unmodified outputs are cleaned up while user-edited files are kept and logged.
+- **Textual TUI v0.1** — optional local terminal UI (`python -m pipeline tui`) over the headless service layer: Run tab for video/image/bundle jobs, Jobs queue with progress + active-job cancel, live Events log, Outputs browser + open-in-default-app, and a Settings form mirroring the CLI flags.
 - **Local preprocessing** — only the synthesis step calls OpenCode; audio extraction, frame filtering, transcription, image hashing, and resizing stay on your machine.
 
 ---
@@ -244,6 +245,26 @@ output\
 
 ---
 
+## TUI v0.1
+
+A thin Textual TUI wraps the same job service and event stream for local, non-CLI operation:
+
+```powershell
+python -m pipeline tui
+```
+
+Tabs:
+
+- **Run** — choose **Video storyboard**, **Single image note**, or **Image bundle folder**, enter the input path, and **Add to Queue**. Jobs run sequentially on a background worker.
+- **Jobs** — live queue table (Job ID, Type, Source, Status, Progress, Output), active-job progress bar, **Cancel Active Job** (`cancel_event`, cached work remains resumable), **Open Selected Output**, and **Refresh Jobs** (reloads persisted `work/_jobs/`).
+- **Events** — live structured event log (same events as `--events-jsonl`, quiet in the terminal), with **Clear Event Log**.
+- **Outputs** — HTML/Markdown files in the current output directory, **Refresh Outputs**, and **Open Selected Output** in the OS default app.
+- **Settings** — all main CLI options: paths/prompts, OpenCode model/server/output language, max width, pHash threshold, max retries, force rechunk, filename mode/slug length, Whisper model/device, sample FPS, chunk mode/threshold/seconds/overlap, skip prep.
+
+The TUI contains no pipeline logic: it builds `VideoJobRequest` / `ImageJobRequest` / `BundleJobRequest` objects and calls `pipeline.service` with `quiet=True`, persisting job state/events under `work/_jobs/`. Keyboard: `Ctrl+Q` quits.
+
+---
+
 ## Long videos and chunking
 
 Long videos can produce hundreds of candidate frames and oversized prompts. Time-window chunking analyzes overlapping segments, caches each window, and stitches a unified storyboard.
@@ -325,6 +346,7 @@ python build_storyboard.py --output-language es
 
 The CLI is a thin wrapper over a headless core designed for future Textual TUI and local web UI front ends:
 
+- **Textual TUI** — `pipeline/tui.py` + `python -m pipeline tui` provides Run/Jobs/Events/Outputs/Settings tabs over the same service requests and event callbacks; launch with `python -m pipeline tui`.
 - **Structured events** — `--events-jsonl` prints one JSON object per line with `event`, `ts`, and payload fields. Video lifecycle events (`run_started`, `prep_*`, `single_shot_*`, `chunk_plan`, `chunk_attempt`, `chunk_reused`, `chunk_completed`, ...) share the stream with image/bundle events (`image_discovered` equivalents via run start, `image_prepare_started`, `image_extraction_attempt`, `image_extraction_completed`, `image_reused`, `image_duplicate_skipped`, `bundle_plan`, `bundle_pass1_item_done`, `bundle_pass1_completed`, `bundle_pass2_attempt`, `bundle_pass2_completed`, ..., `artifacts_written`, `run_completed`, `run_cancelled`, `run_failed`). `pipeline/events.py` provides `Reporter` for callbacks or JSONL.
 - **Service/job layer** — `pipeline/service.py` exposes `VideoJobRequest` (`run_job` / `run_video`), `ImageJobRequest` (`run_image_job`), `BundleJobRequest` (`run_bundle_job`), plus `list_inputs`, `list_bundle_dirs`, `list_prepared_work`, `job_status`, `list_jobs`, and `job_events`. Each job persists state to `work/_jobs/<job_id>.json` and its event stream to `work/_jobs/<job_id>.events.jsonl`; pass a `threading.Event` as `cancel_event` to cancel between chunks/images/passes (completed caches remain for resume).
 - **Normalized item schema** — `pipeline/schema.py` defines the versioned canonical item contract shared by video moments and image notes, plus the bundle document contract, with adapters (`normalized_item_from_moment`) and validation (`normalize_item`, `validate_bundle_response`). See [`pipeline/SCHEMA.md`](pipeline/SCHEMA.md).
@@ -356,7 +378,7 @@ result = run_bundle_job(bundle_req)
 
 ## Tests and CI
 
-The repository includes an offline `unittest` suite covering time-window slicing, chunk cache invalidation, parsing/validation, merging, prompt construction, HTML/Markdown rendering, image metadata/EXIF/pHash dedupe, image extraction caching, two-pass bundle merge/source validation, content-based filename slugging/collision/rename cleanup, service jobs/cancellation, and pipeline orchestration. It needs no ffmpeg, Whisper model, or OpenCode server:
+The repository includes an offline `unittest` suite covering time-window slicing, chunk cache invalidation, parsing/validation, merging, prompt construction, HTML/Markdown rendering, image metadata/EXIF/pHash dedupe, image extraction caching, two-pass bundle merge/source validation, content-based filename slugging/collision/rename cleanup, service jobs/cancellation, Textual TUI request building/queue/cancel/output actions, and pipeline orchestration. It needs no ffmpeg, Whisper model, or OpenCode server:
 
 ```powershell
 python -m unittest discover -v
@@ -411,6 +433,7 @@ video-storyboard-studio/
 │   ├── bundle.py              # Two-pass image bundle synthesis + validation/cache
 │   ├── naming.py              # Title slugging, filename collision index, safe rename cleanup
 │   ├── render_md.py           # YAML frontmatter + Markdown renderers
+│   ├── tui.py + __main__.py   # Textual TUI v0.1 (`python -m pipeline tui`)
 │   ├── prompts.py / opencode.py / errors.py
 ├── system-design/             # Design tokens, font, component kit, brand assets
 ├── docs/screenshots/          # README screenshots (synthetic demo storyboard)
@@ -436,8 +459,8 @@ This repository is evolving from a standalone video-to-storyboard generator into
 
 1. **M1 ✅** — Smart card merging and visual-coupling polish.
 2. **M2 ✅** — Screenshot/image notes + two-pass image-folder bundle guides (Markdown; images-only bundles).
-3. **M2.5 (next)** — Textual TUI v0.1 on top of the headless service/events layer.
-4. **M3** — Periodic inbox processor + Obsidian-compatible wiki with `[[wikilinks]]` and bidirectional storyboard links.
+3. **M2.5 ✅** — Textual TUI v0.1 on top of the headless service/events layer (Run, Jobs/cancel, Events, Outputs, Settings).
+4. **M3 (next)** — Periodic inbox processor + Obsidian-compatible wiki with `[[wikilinks]]` and bidirectional storyboard links + TUI Inbox/Wiki screens.
 5. **M4** — Domain `CONTEXT.md` / `MEMORY.md`, staged reusable skills, and cross-tool AI context bridges.
 
 Full details: [`NEXT_PHASES_PLAN.md`](NEXT_PHASES_PLAN.md).

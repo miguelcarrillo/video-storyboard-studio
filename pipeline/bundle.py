@@ -188,11 +188,12 @@ def run_bundle_job(
     emit: EventCallback | None = None,
     events_jsonl: bool = False,
     cancel_event: threading.Event | None = None,
+    quiet: bool = False,
 ) -> dict[str, Any]:
     """Process one image folder as a topic bundle: pass 1 per image, pass 2 merge."""
     bundle_dir = Path(bundle_dir)
     name = bundle_name or bundle_dir.name
-    reporter = reporter or Reporter(emit=emit, jsonl=events_jsonl)
+    reporter = reporter or Reporter(emit=emit, jsonl=events_jsonl, quiet=quiet)
     started_at = datetime.now()
     language = output_language if output_language in SUPPORTED_LANGUAGES else "en"
     work_root = Path(work_root)

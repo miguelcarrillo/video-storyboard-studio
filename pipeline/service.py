@@ -359,6 +359,7 @@ def run_job(
     emit: EventCallback | None = None,
     cancel_event: threading.Event | None = None,
     events_jsonl: bool = False,
+    quiet: bool = False,
 ) -> dict[str, Any]:
     """Run one video job synchronously while persisting state/events under work/_jobs/."""
     job_id = job_id or new_job_id(request.video_path.stem)
@@ -369,6 +370,7 @@ def run_job(
             emit=append_event,
             cancel_event=cancel_event,
             events_jsonl=events_jsonl,
+            quiet=quiet,
         )
 
     return _run_tracked_job(
@@ -397,6 +399,7 @@ def run_image_job(
     emit: EventCallback | None = None,
     cancel_event: threading.Event | None = None,
     events_jsonl: bool = False,
+    quiet: bool = False,
 ) -> dict[str, Any]:
     """Run one standalone image job while persisting state/events under work/_jobs/."""
     job_id = job_id or new_job_id(request.image_path.stem)
@@ -419,6 +422,7 @@ def run_image_job(
             emit=append_event,
             events_jsonl=events_jsonl,
             cancel_event=cancel_event,
+            quiet=quiet,
         )
 
     return _run_tracked_job(
@@ -442,6 +446,7 @@ def run_bundle_job(
     emit: EventCallback | None = None,
     cancel_event: threading.Event | None = None,
     events_jsonl: bool = False,
+    quiet: bool = False,
 ) -> dict[str, Any]:
     """Run one image-folder bundle job while persisting state/events under work/_jobs/."""
     name = request.resolved_name()
@@ -467,6 +472,7 @@ def run_bundle_job(
             emit=append_event,
             events_jsonl=events_jsonl,
             cancel_event=cancel_event,
+            quiet=quiet,
         )
 
     return _run_tracked_job(
