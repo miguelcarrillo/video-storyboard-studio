@@ -42,8 +42,10 @@ from textual.widgets import (
     TabPane,
 )
 
+from pipeline import inbox as inbox_core
 from pipeline import service as jobs
 from pipeline.errors import PipelineCancelled
+from pipeline.wiki import WikiStore
 
 JOB_TYPE_OPTIONS = [
     ("Video storyboard (.mp4)", "video"),
@@ -54,6 +56,7 @@ JOB_KIND_LABELS = {
     "video": "Video storyboard",
     "image": "Image note",
     "bundle": "Image bundle",
+    "inbox": "Inbox processor",
 }
 SERVICE_KIND_TO_JOB_TYPE = {
     "video_storyboard": "video",
@@ -86,7 +89,7 @@ class StoryboardTUI(App[None]):
     """Textual TUI v0.1."""
 
     TITLE = "Video Storyboard Studio"
-    SUB_TITLE = "TUI v0.1 — video, image & bundle jobs"
+    SUB_TITLE = "TUI — jobs, inbox & wiki"
     BINDINGS = [("ctrl+q", "quit", "Quit")]
 
     CSS = """
@@ -105,6 +108,14 @@ class StoryboardTUI(App[None]):
     #outputs-table { height: 1fr; }
     #outputs-dir-label { margin: 0 0 1 0; color: $text-muted; height: auto; }
     #event-log { height: 1fr; border: round $primary; }
+    #inbox-summary { margin: 0 0 1 0; color: $text-muted; height: auto; }
+    #inbox-message { margin: 0 0 1 0; height: auto; }
+    #inbox-table { height: 1fr; }
+    #wiki-summary { margin: 0 0 1 0; color: $text-muted; height: auto; }
+    #wiki-filter-row { height: auto; margin: 0 0 1 0; }
+    #wiki-domain { width: 32; margin-right: 1; }
+    #wiki-table { height: 2fr; }
+    #wiki-preview { height: 1fr; margin-top: 1; border: round $primary; }
     """
 
     def __init__(self) -> None:
@@ -112,6 +123,10 @@ class StoryboardTUI(App[None]):
         self._jobs: dict[str, dict[str, Any]] = {}
         self._jobs_order: list[str] = []
         self._output_files: list[Path] = []
+        self._inbox_items: list[dict[str, Any]] = []
+        self._inbox_request: inbox_core.InboxRequest | None = None
+        self._wiki_notes: list[dict[str, Any]] = []
+        self._wiki_domain_filter = "__all__"
         self._queue: deque[tuple[str, str, Any]] = deque()
         self._queue_lock = threading.Lock()
         self._worker_alive = False
@@ -169,6 +184,23 @@ class StoryboardTUI(App[None]):
                 with Horizontal(classes="button-row"):
                     yield Button("Refresh Outputs", id="refresh-outputs")
                     yield Button("Open Selected Output", id="open-output")
+            with TabPane("Inbox", id="tab-inbox"):
+                yield Static("Inbox: no hub configured", id="inbox-summary")
+                yield DataTable(id="inbox-table", cursor_type="row", zebra_stripes=True)
+                with Horizontal(classes="button-row"):
+                    yield Button("Process Inbox", id="inbox-process", variant="primary")
+                    yield Button("Scan Inbox", id="inbox-scan")
+                    yield Button("Cancel Active Job", id="inbox-cancel", variant="error")
+                    yield Button("Open Hub", id="inbox-open-hub")
+                yield Static("", id="inbox-message")
+            with TabPane("Wiki", id="tab-wiki"):
+                with Horizontal(id="wiki-filter-row"):
+                    yield Select([("All domains", "__all__")], value="__all__", allow_blank=False, id="wiki-domain")
+                    yield Button("Refresh Wiki", id="wiki-refresh", variant="primary")
+                    yield Button("Open Selected Note", id="wiki-open")
+                yield Static("Wiki: no domains yet", id="wiki-summary")
+                yield DataTable(id="wiki-table", cursor_type="row", zebra_stripes=True)
+                yield RichLog(id="wiki-preview", wrap=True, highlight=False, max_lines=500)
             with TabPane("Settings", id="tab-settings"):
                 with VerticalScroll(id="settings-scroll"):
                     yield Label("Paths & Prompts", classes="section-title")
@@ -195,6 +227,18 @@ class StoryboardTUI(App[None]):
                         Select([("Content title slug", "content"), ("Source stem", "source")], value="content", allow_blank=False, id="filename-mode"),
                     )
                     yield from self._labelled("Slug max length", Input(value="80", id="slug-max-length"))
+
+                    yield Label("Inbox / Wiki", classes="section-title")
+                    yield from self._labelled("Knowledge hub root", Input(value=".", id="hub-root"))
+                    yield from self._labelled("Inbox directory (relative to hub root)", Input(value="inbox", id="inbox-dir"))
+                    yield from self._labelled("Processed archive directory", Input(value="processed", id="processed-dir"))
+                    yield from self._labelled("Domains directory", Input(value="domains", id="domains-dir"))
+                    yield from self._labelled("Shared context index directory", Input(value="shared", id="shared-dir"))
+                    yield from self._labelled("State registry file", Input(value="state.json", id="state-file"))
+                    yield from self._labelled("Default fallback domain", Input(value="unclassified", id="inbox-default-domain"))
+                    yield from self._labelled("MOC threshold (notes per topic tag)", Input(value="5", id="inbox-moc-min-notes"))
+                    yield from self._labelled("Archive processed inputs", Switch(value=True, id="inbox-archive"))
+                    yield from self._labelled("Force re-process unchanged items", Switch(value=False, id="inbox-force"))
 
                     yield Label("Video Settings", classes="section-title")
                     yield from self._labelled("Whisper model", Input(value="base", id="whisper-model"))
@@ -223,9 +267,17 @@ class StoryboardTUI(App[None]):
         self.query_one("#outputs-table", DataTable).add_columns(
             "File", "Format", "Size", "Modified"
         )
+        self.query_one("#inbox-table", DataTable).add_columns(
+            "Item", "Type", "Routing", "Status", "SHA-256"
+        )
+        self.query_one("#wiki-table", DataTable).add_columns(
+            "Domain", "Kind", "Title", "Tags", "File"
+        )
         self.query_one("#active-progress", ProgressBar).update(total=100, progress=0)
         self._refresh_jobs_table(reload_persisted=True)
         self._refresh_outputs_table()
+        self._refresh_inbox_table(rescan=True, create=False)
+        self._refresh_wiki_tables(update_domain_options=True)
         self._update_queue_message()
 
     def on_unmount(self) -> None:
@@ -368,11 +420,89 @@ class StoryboardTUI(App[None]):
 
         raise ValueError(f"Unknown job type: {job_type!r}")
 
+    def _build_inbox_request(self) -> inbox_core.InboxRequest:
+        hub_root = Path(self._value("hub-root") or ".").expanduser()
+        return inbox_core.InboxRequest(
+            root=hub_root,
+            inbox_dir=Path(self._value("inbox-dir") or "inbox").expanduser(),
+            processed_dir=Path(self._value("processed-dir") or "processed").expanduser(),
+            domains_dir=Path(self._value("domains-dir") or "domains").expanduser(),
+            shared_dir=Path(self._value("shared-dir") or "shared").expanduser(),
+            work_dir=Path(self._value("work-dir") or "work").expanduser(),
+            state_file=Path(self._value("state-file") or "state.json").expanduser(),
+            video_prompt_file=Path(self._value("video-prompt") or "prompts/agent_final.md").expanduser(),
+            image_prompt_file=Path(self._value("image-prompt") or "prompts/screenshot_final.md").expanduser(),
+            bundle_prompt_file=Path(self._value("bundle-prompt") or "prompts/bundle_final.md").expanduser(),
+            excluded_dir=Path(self._value("excluded-dir") or "excluded").expanduser(),
+            output_language=self._select_value("output-language"),
+            model=self._value("model") or None,
+            attach=self._value("attach") or None,
+            whisper_model=self._value("whisper-model") or "base",
+            device=self._select_value("device"),
+            sample_fps=self._float_field("sample-fps", "Sample FPS", 0.01),
+            hash_threshold=self._int_field("hash-threshold", "pHash threshold", 0),
+            max_width=self._int_field("max-width", "Max width", 1),
+            skip_prep=self._switch("skip-prep"),
+            chunk_mode=self._select_value("chunk-mode"),
+            chunk_threshold_sec=self._float_field("chunk-threshold-seconds", "Chunk threshold", 1.0),
+            chunk_sec=self._float_field("chunk-seconds", "Chunk length", 1.0),
+            overlap_sec=self._float_field("chunk-overlap-seconds", "Chunk overlap", 0.0),
+            max_retries=self._int_field("max-retries", "Max retries", 0),
+            force_rechunk=self._switch("force-rechunk"),
+            filename_mode=self._select_value("filename-mode"),
+            slug_max_length=self._int_field("slug-max-length", "Slug max length", 1),
+            archive=self._switch("inbox-archive"),
+            force=self._switch("inbox-force"),
+            dry_run=False,
+            moc_min_notes=self._int_field("inbox-moc-min-notes", "MOC threshold", 1),
+            default_domain=self._value("inbox-default-domain") or "unclassified",
+            quiet=True,
+        )
+
+    def _enqueue_inbox_job(self) -> None:
+        try:
+            request = self._build_inbox_request()
+        except Exception as exc:
+            self._set_inbox_message(f"Error: {exc}")
+            return
+        job_id = jobs.new_job_id("inbox")
+        self._jobs[job_id] = {
+            "job_id": job_id,
+            "job_type": "inbox",
+            "kind": JOB_KIND_LABELS["inbox"],
+            "source": str(request.inbox_path),
+            "status": "queued",
+            "progress": 0,
+            "output": None,
+            "error": None,
+            "_inbox_total": 0,
+            "_inbox_done": 0,
+        }
+        self._refresh_jobs_table()
+        with self._queue_lock:
+            self._queue.append((job_id, "inbox", request))
+            start_worker = not self._worker_alive
+            if start_worker:
+                self._worker_alive = True
+        self._update_queue_message()
+        self._set_inbox_message(f"Queued {job_id} (Inbox processor): {request.inbox_path}")
+        self._set_run_message(f"Queued {job_id} (Inbox processor): {request.inbox_path}")
+        if start_worker:
+            thread = threading.Thread(target=self._queue_worker, name="storyboard-tui-worker", daemon=True)
+            self._worker_thread = thread
+            thread.start()
+
     # ---------- job queue worker ----------
 
     def _set_run_message(self, text: str) -> None:
         try:
             self.query_one("#run-message", Static).update(text)
+        except Exception:
+            pass
+
+    def _set_inbox_message(self, text: str) -> None:
+        try:
+            self.query_one("#inbox-message", Static).update(text)
         except Exception:
             pass
 
@@ -468,17 +598,21 @@ class StoryboardTUI(App[None]):
                     request, job_id=job_id, emit=on_event, cancel_event=cancel_event,
                     events_jsonl=False, quiet=True,
                 )
-            else:
+            elif job_type == "bundle":
                 result = jobs.run_bundle_job(
                     request, job_id=job_id, emit=on_event, cancel_event=cancel_event,
                     events_jsonl=False, quiet=True,
+                )
+            else:
+                result = inbox_core.process_inbox(
+                    request, emit=on_event, cancel_event=cancel_event,
                 )
         except PipelineCancelled as exc:
             self._call_ui(self._job_finished, job_id, "cancelled", None, str(exc) or "Cancelled")
         except Exception as exc:
             self._call_ui(self._job_finished, job_id, "failed", None, str(exc))
         else:
-            output = result.get("md_path") or result.get("html_path")
+            output = result.get("md_path") or result.get("html_path") or result.get("output_path")
             self._call_ui(self._job_finished, job_id, "completed", output, None)
         finally:
             self._call_ui(self._clear_active_cancel)
@@ -541,13 +675,46 @@ class StoryboardTUI(App[None]):
                 row["progress"] = 100
         self._refresh_jobs_table()
         self._update_queue_message()
+        if row is not None and row.get("job_type") == "inbox":
+            if status == "completed":
+                self._set_inbox_message(f"Inbox pass completed. Wiki: {row.get('output') or ''}")
+                self._refresh_inbox_table(rescan=True, create=False)
+                self._refresh_wiki_tables(update_domain_options=True)
+            else:
+                self._set_inbox_message(f"Inbox pass {status}" + (f": {error}" if error else ""))
         if status == "completed":
             self._refresh_outputs_table()
         else:
             self._set_run_message(f"Job {job_id} {status}" + (f": {error}" if error else ""))
 
     @staticmethod
+    def _progress_for_inbox_event(row: dict[str, Any], event: dict[str, Any]) -> int:
+        name = str(event.get("event") or "")
+        progress = int(row.get("progress") or 0)
+        if name == "inbox_scan_completed":
+            row["_inbox_total"] = int(event.get("count") or 0)
+            row["_inbox_done"] = 0
+            progress = max(progress, 3)
+        elif name in ("inbox_item_completed", "inbox_item_failed", "inbox_item_skipped", "inbox_item_planned"):
+            total = int(row.get("_inbox_total") or 0)
+            done = int(row.get("_inbox_done") or 0) + 1
+            row["_inbox_done"] = done
+            if total > 0:
+                progress = max(progress, min(95, round(3 + 92 * done / total)))
+            else:
+                progress = max(progress, min(95, 3 + done * 5))
+        elif name == "wiki_synced":
+            progress = max(progress, 96)
+        elif name == "inbox_run_completed":
+            progress = 100
+            row["status"] = "completed"
+        row["progress"] = min(100, progress)
+        return int(row["progress"])
+
+    @staticmethod
     def _progress_for_event(row: dict[str, Any], event: dict[str, Any]) -> int:
+        if row.get("job_type") == "inbox":
+            return StoryboardTUI._progress_for_inbox_event(row, event)
         name = str(event.get("event") or "")
         progress = int(row.get("progress") or 0)
         if name == "run_started":
@@ -646,11 +813,12 @@ class StoryboardTUI(App[None]):
             }
             self._jobs[job_id] = row
         progress = self._progress_for_event(row, event)
-        output = event.get("md_path") or event.get("html_path") or event.get("output_html")
-        if isinstance(output, str) and output:
-            row["output"] = output
-        if event.get("error"):
-            row["error"] = str(event.get("error"))
+        if row.get("job_type") != "inbox":
+            output = event.get("md_path") or event.get("html_path") or event.get("output_html")
+            if isinstance(output, str) and output:
+                row["output"] = output
+            if event.get("error"):
+                row["error"] = str(event.get("error"))
         self._refresh_jobs_table()
         if job_id == self._active_job_id:
             try:
@@ -811,6 +979,176 @@ class StoryboardTUI(App[None]):
         else:
             self._notify(f"Could not open {path}", "error")
 
+    # ---------- inbox / wiki tables ----------
+
+    def _refresh_inbox_table(self, rescan: bool = True, create: bool = False) -> None:
+        try:
+            request = self._build_inbox_request()
+        except Exception as exc:
+            self._set_inbox_message(f"Error: {exc}")
+            return
+        self._inbox_request = request
+        rows: list[dict[str, Any]] = []
+        try:
+            if create:
+                inbox_core.ensure_hub_layout(request, create_index=True)
+            if rescan:
+                state = inbox_core.load_state(request.state_path)
+                index = inbox_core.load_context_index(request.shared_path)
+                discovered = inbox_core.discover_inbox_items(request.inbox_path)
+                for item in discovered:
+                    digest = inbox_core.item_sha256(item["path"])
+                    prior = state["items"].get(item["key"])
+                    if isinstance(prior, dict) and prior.get("sha256") == digest and prior.get("status") == "completed":
+                        status = "unchanged"
+                    elif isinstance(prior, dict) and prior.get("status") == "completed":
+                        status = "modified"
+                    else:
+                        status = "new"
+                    explicit = item.get("explicit_domain")
+                    if explicit:
+                        routing = f"{explicit} (explicit)"
+                    else:
+                        guessed = inbox_core.classify_domain(
+                            item["key"],
+                            index,
+                            default=request.default_domain,
+                        )
+                        routing = f"auto ({guessed})"
+                    rows.append({
+                        **item,
+                        "sha256": digest,
+                        "status": status,
+                        "routing": routing,
+                    })
+                self._inbox_items = rows
+            else:
+                rows = list(self._inbox_items)
+            counts = {status: sum(1 for row in rows if row.get("status") == status) for status in ("new", "modified", "unchanged")}
+            if not request.inbox_path.is_dir():
+                summary = f"Inbox: {request.inbox_path} (not found yet)"
+            else:
+                summary = (
+                    f"Inbox: {request.inbox_path} — {len(rows)} item(s): "
+                    f"{counts['new']} new, {counts['modified']} modified, {counts['unchanged']} unchanged"
+                )
+            self.query_one("#inbox-summary", Static).update(summary)
+        except Exception as exc:
+            rows = []
+            self._inbox_items = []
+            self._set_inbox_message(f"Scan error: {exc}")
+        try:
+            table = self.query_one("#inbox-table", DataTable)
+            table.clear(columns=False)
+            for row in rows:
+                table.add_row(
+                    str(row.get("key") or ""),
+                    str(row.get("kind") or ""),
+                    str(row.get("routing") or ""),
+                    str(row.get("status") or ""),
+                    str(row.get("sha256") or "")[:12],
+                    key=str(row.get("key") or ""),
+                )
+        except Exception:
+            pass
+
+    def _refresh_wiki_tables(self, update_domain_options: bool = True) -> None:
+        try:
+            request = self._build_inbox_request()
+            try:
+                moc_min = int(self._value("inbox-moc-min-notes") or "5")
+            except ValueError:
+                moc_min = 5
+            store = WikiStore(request.domains_path, moc_min_notes=max(1, moc_min))
+            domains = store.list_domains()
+            select = self.query_one("#wiki-domain", Select)
+            if self._wiki_domain_filter not in domains:
+                self._wiki_domain_filter = "__all__"
+            if update_domain_options:
+                options = [("All domains", "__all__")] + [(domain, domain) for domain in domains]
+                select.set_options(options)
+                select.value = self._wiki_domain_filter
+            filter_domain = None if self._wiki_domain_filter == "__all__" else self._wiki_domain_filter
+            notes = store.list_all_notes(filter_domain)
+            self._wiki_notes = notes
+            table = self.query_one("#wiki-table", DataTable)
+            table.clear(columns=False)
+            for note in notes:
+                path = Path(note["path"])
+                try:
+                    rel = path.resolve().relative_to(request.domains_path.resolve()).as_posix()
+                except (ValueError, OSError):
+                    rel = str(path)
+                table.add_row(
+                    str(note.get("domain") or ""),
+                    str(note.get("kind") or ""),
+                    str(note.get("title") or ""),
+                    ", ".join(str(tag) for tag in (note.get("tags") or [])),
+                    rel,
+                    key=str(path),
+                )
+            domain_text = ", ".join(domains) if domains else "none"
+            summary = (
+                f"Wiki: {len(notes)} note(s) in {len(domains)} domain(s) "
+                f"({domain_text}) under {request.domains_path}"
+            )
+            self.query_one("#wiki-summary", Static).update(summary)
+            self._update_wiki_preview()
+        except Exception as exc:
+            self._wiki_notes = []
+            try:
+                self.query_one("#wiki-summary", Static).update(f"Wiki error: {exc}")
+            except Exception:
+                pass
+
+    def _selected_wiki_note(self) -> dict[str, Any] | None:
+        try:
+            index = self.query_one("#wiki-table", DataTable).cursor_row
+        except Exception:
+            return None
+        if index < 0 or index >= len(self._wiki_notes):
+            return None
+        return self._wiki_notes[index]
+
+    def _update_wiki_preview(self) -> None:
+        try:
+            preview = self.query_one("#wiki-preview", RichLog)
+            preview.clear()
+            note = self._selected_wiki_note()
+            if note is None:
+                return
+            path = Path(note["path"])
+            if path.is_file():
+                preview.write(path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            pass
+
+    def _open_selected_wiki_note(self) -> None:
+        note = self._selected_wiki_note()
+        if note is None:
+            self._notify("Select a wiki note first.", "warning")
+            return
+        path = Path(note["path"])
+        if open_path(path):
+            self._notify(f"Opened {path.name}", "information")
+        else:
+            self._notify(f"Could not open {path}", "error")
+
+    def _open_inbox_hub(self) -> None:
+        try:
+            request = self._build_inbox_request()
+        except Exception as exc:
+            self._set_inbox_message(f"Error: {exc}")
+            return
+        target = Path(request.root)
+        if not target.exists():
+            self._set_inbox_message(f"Hub root not found: {target}")
+            return
+        if open_path(target):
+            self._set_inbox_message(f"Opened hub root: {target}")
+        else:
+            self._set_inbox_message(f"Could not open hub root: {target}")
+
     def _notify(self, message: str, severity: str = "information") -> None:
         try:
             self.notify(message, severity=severity)
@@ -849,7 +1187,35 @@ class StoryboardTUI(App[None]):
         elif button_id == "apply-settings":
             self._refresh_jobs_table(reload_persisted=True)
             self._refresh_outputs_table()
+            self._refresh_inbox_table(rescan=True, create=False)
+            self._refresh_wiki_tables(update_domain_options=True)
             self._notify("Settings applied; tables refreshed.", "information")
+        elif button_id == "inbox-scan":
+            self._refresh_inbox_table(rescan=True, create=True)
+            self._set_inbox_message("Inbox scanned.")
+        elif button_id == "inbox-process":
+            self._enqueue_inbox_job()
+        elif button_id == "inbox-cancel":
+            self._cancel_active_job()
+        elif button_id == "inbox-open-hub":
+            self._open_inbox_hub()
+        elif button_id == "wiki-refresh":
+            self._refresh_wiki_tables(update_domain_options=True)
+            self._notify("Wiki refreshed.", "information")
+        elif button_id == "wiki-open":
+            self._open_selected_wiki_note()
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "wiki-domain":
+            self._wiki_domain_filter = str(event.value) or "__all__"
+            self._refresh_wiki_tables(update_domain_options=False)
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        try:
+            if event.data_table.id == "wiki-table":
+                self._update_wiki_preview()
+        except Exception:
+            pass
 
 
 def main() -> None:

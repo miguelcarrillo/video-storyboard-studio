@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -13,6 +14,7 @@ from PIL import Image, ImageDraw
 
 from pipeline import inbox
 from pipeline import inbox_cli
+from pipeline.errors import PipelineCancelled
 from pipeline.schema import normalized_item_from_moment
 from pipeline.wiki import parse_wiki_note
 
@@ -455,6 +457,23 @@ Research, essays and outlines.
         self.assertTrue(input_path.exists())
         entry = inbox.load_state(root / "state.json")["items"]["backend-development/one.png"]
         self.assertIsNone(entry["processed_path"])
+
+    def test_cancel_before_item_raises_and_leaves_inbox_untouched(self):
+        root = self._root("cancel-hub")
+        request = self._request(root)
+        inbox.init_hub(request)
+        (root / "inbox" / "backend-development").mkdir(parents=True)
+        input_path = root / "inbox" / "backend-development" / "one.png"
+        input_path.write_bytes(b"payload")
+        cancel = threading.Event()
+        cancel.set()
+        events = []
+        with mock.patch.object(inbox, "_extract_item", side_effect=AssertionError("must not extract")):
+            with self.assertRaises(PipelineCancelled):
+                inbox.process_inbox(request, emit=events.append, cancel_event=cancel)
+        self.assertTrue(input_path.exists())
+        self.assertEqual(events[-1]["event"], "inbox_cancelled")
+        self.assertEqual(inbox.load_state(root / "state.json")["items"], {})
 
     def test_real_image_and_bundle_adapters(self):
         root = self._root("real-hub")

@@ -11,11 +11,13 @@ from unittest import mock
 
 from textual.widgets import Button, DataTable, Input, RichLog, Select, Static, Switch, TabbedContent
 
+from pipeline import inbox as inbox_core
 from pipeline import service as jobs
 from pipeline import tui
 from pipeline.errors import PipelineCancelled
 from pipeline.service import BundleJobRequest, ImageJobRequest, VideoJobRequest
 from pipeline.tui import StoryboardTUI
+from pipeline.wiki import WikiStore
 
 
 async def wait_for(predicate, pilot, timeout: float = 5.0):
@@ -95,6 +97,24 @@ class StoryboardTuiTests(unittest.IsolatedAsyncioTestCase):
         app.query_one("#video-prompt", Input).value = self.video_prompt
         app.query_one("#image-prompt", Input).value = self.image_prompt
         app.query_one("#bundle-prompt", Input).value = self.bundle_prompt
+        # Isolate tests from any persisted jobs in the developer's local work/_jobs directory.
+        app._jobs.clear()
+        app._jobs_order.clear()
+        app._refresh_jobs_table()
+
+    def _set_inbox_paths(self, app, hub_root: Path):
+        self._set_paths(app)
+        app.query_one("#hub-root", Input).value = str(hub_root)
+        app.query_one("#inbox-dir", Input).value = "inbox"
+        app.query_one("#processed-dir", Input).value = "processed"
+        app.query_one("#domains-dir", Input).value = "domains"
+        app.query_one("#shared-dir", Input).value = "shared"
+        app.query_one("#state-file", Input).value = "state.json"
+        app.query_one("#work-dir", Input).value = str(hub_root / "work")
+        app.query_one("#inbox-default-domain", Input).value = "unclassified"
+        app.query_one("#inbox-moc-min-notes", Input).value = "5"
+        app.query_one("#inbox-archive", Switch).value = True
+        app.query_one("#inbox-force", Switch).value = False
 
     async def test_mount_image_job_queue_events_outputs(self):
         app = StoryboardTUI()
@@ -277,6 +297,164 @@ class StoryboardTuiTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual(app._jobs, {})
             self.assertIn("Error:", str(app.query_one("#run-message", Static).render()))
+
+    async def test_inbox_tab_scan_process_and_wiki_screen(self):
+        hub_root = self.tmp / "hub"
+        (hub_root / "inbox" / "backend-development" / "topic").mkdir(parents=True)
+        (hub_root / "inbox" / "backend-development" / "shot.png").write_bytes(b"fake screenshot")
+        (hub_root / "inbox" / "backend-development" / "topic" / "a.png").write_bytes(b"fake bundle")
+
+        def fake_extract(item, request, item_root, emit, cancel_event):
+            emit({"event": "run_started", "ts": "2026-01-01T00:00:00", "kind": item["kind"]})
+            if item["kind"] == "bundle":
+                items = [
+                    {
+                        "category": "Concept",
+                        "title": f"FastAPI Topic {idx}",
+                        "summary": f"Topic summary {idx}.",
+                        "sub_points": [f"Point {idx}"],
+                        "tags": ["fastapi"],
+                    }
+                    for idx in range(1, 6)
+                ]
+                return {"kind": "bundle", "title": "FastAPI Bundle", "items": items}
+            return {
+                "kind": "image",
+                "title": "Dependency Injection",
+                "items": [{
+                    "category": "Concept",
+                    "title": "Dependency Injection",
+                    "summary": "Inject dependencies.",
+                    "sub_points": ["Use Depends"],
+                    "tags": ["fastapi"],
+                }],
+            }
+
+        app = StoryboardTUI()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            self._set_inbox_paths(app, hub_root)
+            tabs = app.query_one("#tabs", TabbedContent)
+            await pilot.click(tabs.get_tab("tab-inbox"))
+            await wait_for(lambda: tabs.active == "tab-inbox", pilot)
+            await pilot.pause(0.1)
+            await pilot.click("#inbox-scan")
+            await wait_for(lambda: app.query_one("#inbox-table", DataTable).row_count == 2, pilot)
+            scan_summary = str(app.query_one("#inbox-summary", Static).render())
+            self.assertIn("2 item(s)", scan_summary)
+            self.assertIn("2 new", scan_summary)
+            inbox_table = app.query_one("#inbox-table", DataTable)
+            first_row = [str(cell) for cell in inbox_table.get_row_at(0)]
+            self.assertIn("backend-development", " ".join(first_row))
+
+            with mock.patch.object(inbox_core, "_extract_item", fake_extract):
+                await pilot.click("#inbox-process")
+                await wait_for(
+                    lambda: any(
+                        row.get("job_type") == "inbox" and row.get("status") == "completed"
+                        for row in app._jobs.values()
+                    ) and app._active_job_id is None,
+                    pilot,
+                )
+                await pilot.pause(0.2)
+
+                inbox_job = [row for row in app._jobs.values() if row.get("job_type") == "inbox"][0]
+                self.assertEqual(inbox_job["progress"], 100)
+                self.assertTrue(str(inbox_job["output"]).endswith("domains"))
+                jobs_table = app.query_one("#jobs-table", DataTable)
+                jobs_values = [str(cell) for cell in jobs_table.get_row_at(0)]
+                self.assertIn("Inbox processor", " ".join(jobs_values))
+                # Raw inputs were archived and the inbox table refreshed to zero pending items.
+                self.assertFalse((hub_root / "inbox" / "backend-development" / "shot.png").exists())
+                self.assertTrue((hub_root / "processed" / "backend-development" / "shot.png").is_file())
+                self.assertEqual(app.query_one("#inbox-table", DataTable).row_count, 0)
+                # Wiki table was refreshed with atomic notes + a MOC for the shared tag.
+                wiki_table = app.query_one("#wiki-table", DataTable)
+                self.assertEqual(wiki_table.row_count, 7)
+                wiki_summary = str(app.query_one("#wiki-summary", Static).render())
+                self.assertIn("7 note(s)", wiki_summary)
+                self.assertIn("1 domain(s)", wiki_summary)
+                wiki_titles = {str(note["title"]) for note in app._wiki_notes}
+                self.assertIn("Dependency Injection", wiki_titles)
+                self.assertIn("FastAPI Topic 1", wiki_titles)
+                self.assertIn("MOC - fastapi", wiki_titles)
+                # Domain filter select switches to the discovered domain.
+                domain_select = app.query_one("#wiki-domain", Select)
+                domain_select.value = "backend-development"
+                await pilot.pause(0.1)
+                self.assertEqual(str(domain_select.value), "backend-development")
+                self.assertEqual(app._wiki_domain_filter, "backend-development")
+                self.assertEqual(app.query_one("#wiki-table", DataTable).row_count, 7)
+                await pilot.click(tabs.get_tab("tab-wiki"))
+                await wait_for(lambda: tabs.active == "tab-wiki", pilot)
+                await pilot.pause(0.1)
+                preview = app.query_one("#wiki-preview", RichLog)
+                self.assertGreaterEqual(len(preview.lines), 1)
+                with mock.patch.object(tui, "open_path", return_value=True) as opened:
+                    app.query_one("#wiki-table", DataTable).move_cursor(row=0)
+                    await pilot.click("#wiki-open")
+                    self.assertEqual(opened.call_count, 1)
+                    self.assertEqual(opened.call_args[0][0].suffix, ".md")
+
+    async def test_inbox_request_settings_and_validation(self):
+        hub_root = self.tmp / "hub-settings"
+        app = StoryboardTUI()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            self._set_inbox_paths(app, hub_root)
+            app.query_one("#inbox-moc-min-notes", Input).value = "4"
+            app.query_one("#inbox-default-domain", Input).value = "misc"
+            app.query_one("#inbox-force", Switch).value = True
+            app.query_one("#inbox-archive", Switch).value = False
+            app.query_one("#output-language", Select).value = "es"
+            app.query_one("#sample-fps", Input).value = "0.5"
+            app.query_one("#filename-mode", Select).value = "source"
+            request = app._build_inbox_request()
+            self.assertEqual(request.root, hub_root)
+            self.assertEqual(request.inbox_path, hub_root / "inbox")
+            self.assertEqual(request.processed_path, hub_root / "processed")
+            self.assertEqual(request.domains_path, hub_root / "domains")
+            self.assertEqual(request.shared_path, hub_root / "shared")
+            self.assertEqual(request.work_path, hub_root / "work")
+            self.assertEqual(request.state_path, hub_root / "state.json")
+            self.assertEqual(request.moc_min_notes, 4)
+            self.assertEqual(request.default_domain, "misc")
+            self.assertTrue(request.force)
+            self.assertFalse(request.archive)
+            self.assertEqual(request.output_language, "es")
+            self.assertEqual(request.sample_fps, 0.5)
+            self.assertEqual(request.filename_mode, "source")
+            self.assertTrue(request.quiet)
+            self.assertEqual(request.video_prompt_file, Path(self.video_prompt))
+            self.assertEqual(request.image_prompt_file, Path(self.image_prompt))
+
+            app.query_one("#inbox-moc-min-notes", Input).value = "not-a-number"
+            app._enqueue_inbox_job()
+            self.assertEqual(app._jobs, {})
+            self.assertIn("Error:", str(app.query_one("#inbox-message", Static).render()))
+            app.query_one("#inbox-moc-min-notes", Input).value = "5"
+
+            # Wiki store notes (including user notes) load into the Wiki screen and can be opened.
+            store = WikiStore(hub_root / "domains")
+            generated = store.upsert_note(
+                "backend-development",
+                title="Dependency Injection",
+                summary="DI.",
+                tags=["fastapi"],
+            )
+            custom_dir = hub_root / "domains" / "backend-development" / "wiki"
+            custom_path = custom_dir / "Custom Note.md"
+            custom_path.write_text("# Custom Note\n\nManual entry.\n", encoding="utf-8")
+            app._refresh_wiki_tables(update_domain_options=True)
+            await pilot.pause(0.1)
+            self.assertEqual(app.query_one("#wiki-table", DataTable).row_count, 2)
+            self.assertIn("backend-development", str(app.query_one("#wiki-summary", Static).render()))
+            with mock.patch.object(tui, "open_path", return_value=True) as opened:
+                app.query_one("#wiki-table", DataTable).move_cursor(row=0)
+                app._open_selected_wiki_note()
+                self.assertEqual(opened.call_count, 1)
+                self.assertTrue(Path(opened.call_args[0][0]).is_file())
+            self.assertTrue(Path(generated["path"]).is_file())
 
     async def test_persisted_jobs_outputs_and_open_actions(self):
         job_dir = self.work / "_jobs"

@@ -890,6 +890,7 @@ def process_inbox(
     )
     summary: dict[str, Any] = {
         "inbox_dir": str(request.inbox_path),
+        "output_path": str(request.domains_path),
         "processed": 0,
         "skipped": 0,
         "planned": 0,
