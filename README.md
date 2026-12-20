@@ -306,3 +306,9 @@ Full details: [`NEXT_PHASES_PLAN.md`](NEXT_PHASES_PLAN.md).
 - Local artifacts (`work/`, `output/`, `videos/`, `videos_*/`, `raw_sources/`) are intentionally ignored by Git — they are large and may contain copyrighted or personal content.
 - The pipeline needs ffmpeg and a working OpenCode setup to process videos; the prompt, helpers, and HTML renderer can still be inspected and used offline.
 - Example commands are shown for Windows PowerShell; the Python pipeline itself is cross-platform.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).
