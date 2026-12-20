@@ -48,8 +48,28 @@ A topic folder bundle (`--batch-mode bundle`) emits a merged Markdown document w
 
 `bundle` documents also store `sources` (kept source files after pHash dedupe) and `bundle_name`; `pipeline/bundle.py::validate_bundle_response` rejects unknown `source_refs` and missing schema fields.
 
+## Wiki notes (M3)
+
+Inbox processing maps normalized video moments, image-note items and bundle items into atomic notes under `domains/<domain>/wiki/<Note Title>.md` (`pipeline/wiki.py`). Generated frontmatter:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `title` | `str` | Sanitized note title; equals the file basename so Obsidian `[[Note Title]]` resolves without aliases. |
+| `kind` | `str` | `wiki_note` for atomic notes, `moc` for Map of Content indexes. |
+| `domain` | `str` | Normalized domain folder name. |
+| `category` | `str` | Canonical English category (from schema/bundle item). |
+| `tags` | `list[str]` | Union of item tags; drives reciprocal wikilinks and MOC threshold (default 5 notes per tag). |
+| `summary` | `str` | Concise takeaway; latest non-empty summary wins on same-title updates. |
+| `sources` | `list[str]` | Processed source labels (bundle items include `(sources: ...)` refs). |
+| `storyboards` | `list[str]` | Companion storyboard HTML filenames under `domains/<domain>/storyboards/`; rendered as `[Open Visual Storyboard](../storyboards/<file>)`. |
+| `schema_version` | `int` | `1`. |
+| `generated_by` | `str` | `video-storyboard-studio`; only generated notes are rewritten. |
+| `updated_at` | `str` | ISO timestamp. |
+
+Body sections: `## Key Points` (union bullets), `## Related` (valid reciprocal `[[Note Title]]` links within the same domain), `## Sources` (storyboard links + source labels). MOC notes use `kind: moc`, `topic`, `tags: [moc, <tag>]` and list member notes; they are excluded from note counts and linking. Companion HTML storyboards contain an idempotent `<section id="wiki-links">` backlink block pointing to `../wiki/<note-file>`.
+
 ## Notes
 
 - Serialization is UTF-8 JSON; key order for normalized items follows `NORMALIZED_ITEM_FIELDS`.
 - Existing `storyboard.json` v1 remains unchanged for backwards compatibility; consumers can adapt moments with `normalized_item_from_moment`.
-- M2 image extraction emits `kind: "image_note"` items; bundle pass 2 consumes pass-1 normalized items and produces a bundle document; M3 wiki synthesis should consume normalized items / bundle documents.
+- M2 image extraction emits `kind: "image_note"` items; bundle pass 2 consumes pass-1 normalized items and produces a bundle document; M3 wiki synthesis (`pipeline/inbox.py` + `pipeline/wiki.py`) consumes normalized items and bundle documents deterministically and tracks inbox content hashes in `state.json`.

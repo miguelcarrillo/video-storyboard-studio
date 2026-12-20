@@ -95,18 +95,22 @@ knowledge-hub/
 
 ---
 
-### Phase 3: Periodic Inbox Processor & Obsidian-Compatible Wiki
+### Phase 3: Periodic Inbox Processor & Obsidian-Compatible Wiki (✅ Completed in M3)
 **Goal:** Automate periodic ingestion from `inbox/` into an interlinked Obsidian vault while keeping visual storyboards accessible alongside text notes.
 
-* **Key Deliverables:**
-  * **Idempotent State Registry (`state.json`):** Track SHA-256 content hashes and source paths so periodic runs (manual or scheduled via Windows Task Scheduler) process only new or modified inbox items and archive completed inputs to `processed/`.
-  * **Domain Routing:** Route items by inbox subfolder (`inbox/backend-development/...`) or auto-classify unclassified items using `shared/CONTEXT_INDEX.md`.
-  * **Wiki Synthesis & `[[Wikilink]]` Linking:**
-    * Map extracted takeaways into atomic topic notes under `domains/<domain>/wiki/`.
-    * Inject valid `[[Note Title]]` links to existing notes in the same domain and generate lightweight Map of Content (MOC) index notes when a topic accumulates ≥5 notes.
-    * Embed bidirectional links between wiki notes and companion HTML storyboards (`[Open Visual Storyboard](../storyboards/<stem>.html)`).
-  * **Hidden Provenance:** Keep `trajectory.json` and run logs in `work/_logs/` so the Obsidian vault stays clean and distraction-free.
-* **Exit Criteria:** Dropping raw captures into `inbox/` and running the processor updates existing wiki notes, creates linked new notes, links companion storyboards, and leaves zero duplicate entries on re-runs.
+* **Delivered:**
+  * **Idempotent State Registry (`state.json`):** Tracks SHA-256 file hashes / deterministic bundle-tree hashes, source paths, resolved domains, produced wiki note titles, storyboards, processed paths and hidden run logs. Unchanged completed items are skipped (no duplicate notes); modified items are reprocessed and update existing generated notes in place; `--force` overrides skipping.
+  * **Inbox discovery, routing and archiving:** `pipeline/inbox.py` discovers explicit domain folders (`inbox/<domain>/...`), loose files and bundle folders. Unclassified/root items are auto-classified using domain names/descriptions/keywords in `shared/CONTEXT_INDEX.md` (filename, then extracted titles/summary/tags) with configurable fallback (`--default-domain`). Successful inputs are archived to `processed/<domain>/...` with relative paths preserved and collision-safe `-<hash8>` suffixes; byte-identical re-drops are deduplicated; `--no-archive` keeps inputs in place.
+  * **Wiki Synthesis & `[[Wikilink]]` Linking (`pipeline/wiki.py`):**
+    * Extracted video moments, image-note items and bundle items map into atomic notes under `domains/<domain>/wiki/<Note Title>.md` with YAML frontmatter (`title`, `kind: wiki_note`, `domain`, `category`, `tags`, `summary`, `sources`, `storyboards`, `schema_version`, `generated_by`, `updated_at`) and `## Key Points` / `## Related` / `## Sources`.
+    * Generated note filenames equal sanitized titles so Obsidian resolves `[[Note Title]]` without aliases. Same-title updates union tags, key points, sources and storyboards; colliding user-authored notes are preserved and generated notes get numbered titles.
+    * Valid reciprocal `[[wikilinks]]` are injected among notes in the same domain using shared tags + title-token overlap; external notes are never rewritten but can be link targets.
+    * Lightweight Map of Content (`MOC - <tag>.md`) indexes are generated/updated when a topic tag reaches `--moc-min-notes` (default 5) generated notes and excluded from note counts/linking.
+  * **Bidirectional Storyboards:** Inbox videos render companion `domains/<domain>/storyboards/<stem>.html` with frames under `storyboards/assets/<stem>/`; wiki notes embed `[Open Visual Storyboard](../storyboards/<stem>.html)` and companion HTML gets a `#wiki-links` backlink section.
+  * **Hidden Provenance:** Extraction `trajectory.json`, `events.jsonl` and `run.json` (plus per-item working artifacts) live under `work/_logs/<item>/`, keeping the Obsidian vault clean; inbox `--events-jsonl` wraps extraction events with `item` and emits inbox lifecycle/routing/wiki/sync events.
+  * **CLI + TUI:** `python -m pipeline inbox` (`pipeline/inbox_cli.py`; `--init`, `--dry-run`, `--force`, `--no-archive`, `--moc-min-notes`, extraction flags, `--events-jsonl`) and new TUI **Inbox** (scan/process/cancel/open hub) and **Wiki** (domain filter, notes/MOC table, Markdown preview, open note) screens over the same shared job queue; Settings gained hub/inbox/wiki paths and MOC threshold/archive/force controls.
+  * **Tests:** Offline coverage for context-index parsing/routing, discovery, idempotent state skip/update, archive/no-archive/failure-retry/cancellation, video storyboard bidirectional links, real image+bundle adapter integration, wiki note upsert/merge/user-note protection, reciprocal/valid wikilinks, MOC threshold/idempotence, storyboard backlinks, CLI init/help, and TUI Inbox/Wiki screens.
+* **Exit Criteria:** Dropping raw captures into `inbox/` and running the processor updates existing wiki notes, creates linked new notes, links companion storyboards, and leaves zero duplicate entries on re-runs. (Met; verified by offline tests.)
 
 ---
 
@@ -133,5 +137,5 @@ knowledge-hub/
 | **M1 ✅** | Card-merging update in `agent_final.md` + `build_storyboard.py` (completed, tagged v1.0.0) | Cleaner visual pacing on dense tutorials |
 | **M2 ✅** | Screenshot/image notes + subfolder `--batch-mode bundle` two-pass Markdown guides (images-only in M2) | Turn screenshot sets/topic folders into clean, deduplicated notes and guides |
 | **M2.5 ✅** | Textual TUI v0.1 over `pipeline/service.py` + `pipeline/events.py` | Local job runner/queue/log UI for video, image and bundle jobs |
-| **M3 (next)** | `inbox/` watcher/runner + state tracking + Obsidian `[[wikilink]]` writer + TUI Inbox/Wiki screens | Automated personal wiki with bidirectional storyboard links |
-| **M4** | Domain `CONTEXT.md` / `MEMORY.md` updater + staged skill generator + TUI review screens | Cross-tool AI memory & reusable skills across all projects |
+| **M3 ✅** | `inbox/` watcher/runner + state tracking + Obsidian `[[wikilink]]` writer + TUI Inbox/Wiki screens | Automated personal wiki with bidirectional storyboard links |
+| **M4 (next)** | Domain `CONTEXT.md` / `MEMORY.md` updater + staged skill generator + TUI review screens | Cross-tool AI memory & reusable skills across all projects |

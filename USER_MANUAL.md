@@ -4,6 +4,8 @@
 
 The **Storyboard Generator** converts technical videos into clean, non-redundant two-column HTML storyboards **and** converts screenshots / topic screenshot folders into clean, deduplicated Markdown knowledge notes. Structured JSON and audit trajectory logs are written alongside every artifact.
 
+M3 adds an optional **periodic inbox processor and Obsidian-compatible multi-domain wiki**: drop raw captures into `inbox/` (or `inbox/<domain>/`), run `python -m pipeline inbox`, and the existing video/image/bundle extractors feed atomic wiki notes with `[[wikilinks]]`, Map of Content indexes, bidirectional HTML storyboard links, and idempotent content-hash state tracking under `state.json`.
+
 ### Hybrid Pipeline Division of Responsibilities
 
 * **Deterministic Python (`build_storyboard.py` + `pipeline/`):**
@@ -12,6 +14,7 @@ The **Storyboard Generator** converts technical videos into clean, non-redundant
   * Slices long videos into overlapping time windows when needed, caches each window with a prompt/language/model/input fingerprint, deduplicates boundary moments, validates schema/frame references, and renders final HTML and `trajectory.md` locally.
   * For images: reads EXIF `DateTimeOriginal`/file mtime for `captured_at`, makes downscaled orientation-corrected working copies, dedupes near-identical screenshots with `pHash`, validates normalized `image_note` items, and renders Markdown frontmatter/notes.
   * For image bundles: runs two passes (cached per-image extraction, then coherence merge) with cache fingerprints and deterministic validation of `source_refs`.
+  * For the M3 inbox/wiki: discovers supported inbox items, hashes files/bundle trees (SHA-256), skips unchanged completed items via `state.json`, routes explicit domains or auto-classifies unclassified items from `shared/CONTEXT_INDEX.md` keywords, renders atomic Obsidian notes (`domains/<domain>/wiki/`), computes valid reciprocal `[[wikilinks]]`, generates `MOC - <tag>.md` indexes at ≥5 notes, injects storyboard backlinks, and archives completed raw inputs to `processed/` with collision-safe suffixes.
 * **Agentic Synthesis (`opencode run` + prompts):**
   * `prompts/agent_final.md` (video): filters intros/outros/filler, selects substantive moments, matches frames with `+2s` to `+4s` visual-reveal lag awareness, generalizes titles, writes concise `speech_summary` takeaways with zero visual narration, and merges visual-coupled beats with optional `sub_points`/timestamp ranges.
   * `prompts/screenshot_final.md` (images): extracts a variable-length `items` list (0, 1, or many) into normalized `image_note` items from each image, ignoring UI chrome and avoiding visual narration/OCR dumps. `captured_at`, `source`, `asset`, `language`, and schema fields are filled by Python.
@@ -35,6 +38,15 @@ The **Storyboard Generator** converts technical videos into clean, non-redundant
 * `--output-language es` localizes prompts, note content, and bundle category headings (frontmatter keys/category enum values remain canonical English).
 * M2 bundles are images-only and Markdown-only; HTML bundle output is deferred. Loose top-level images/videos are always processed individually; video files inside bundle subfolders are ignored with a warning.
 
+### Generated Wiki Output (M3 Inbox)
+
+* **Atomic note (`domains/<domain>/wiki/<Note Title>.md`)**: YAML frontmatter `title`, `kind: "wiki_note"`, `domain`, `category`, `tags`, `summary`, `sources`, `storyboards`, `schema_version`, `generated_by`, `updated_at`. Body: title, summary, `## Key Points` bullets, `## Related` valid reciprocal `[[Note Title]]` wikilinks, `## Sources` with `[Open Visual Storyboard](../storyboards/<stem>.html)` (videos) and processed source labels.
+* **Map of Content (`domains/<domain>/wiki/MOC - <tag>.md`)**: generated when a topic tag reaches `--moc-min-notes` (default 5) generated notes; frontmatter `kind: "moc"`, `topic`; body lists `[[Note Title]]` links. MOCs are excluded from note counts and related-link scoring.
+* **Companion storyboards (`domains/<domain>/storyboards/<stem>.html`)**: videos processed from inbox are rendered with frames copied to `storyboards/assets/<stem>/`; HTML gains a `#wiki-links` section linking back to generated wiki notes.
+* **Hidden provenance (`work/_logs/<item>/`)**: `trajectory.json`, extraction `events.jsonl`, `run.json` (status/domain/wiki notes/archive path), plus the normal per-item pipeline working files; the Obsidian vault stays clean.
+* **Archive (`processed/<domain>/...`)**: completed raw files/folders are moved preserving relative paths; modified reruns preserve older versions with `-<hash8>` suffixes, and byte-identical re-drops are deduplicated. `--no-archive` leaves raw inputs in `inbox/`.
+* **Idempotent state (`state.json`)**: content hashes + source paths + resolved domains + produced note titles/storyboards; unchanged completed items are skipped with zero duplicates. `--force` reprocesses anyway.
+
 ---
 
 ## 2. Workspace Directory Layout
@@ -44,18 +56,23 @@ video-storyboard-studio/
 ├── raw_sources/                 # Original downloaded videos (untouched archive)
 ├── videos/                      # Active input folder processed by build_storyboard.py
 ├── screenshots/                 # Optional image/bundle input folder (topic subfolders = bundles)
+├── inbox/                       # M3 raw landing zone (domain folders or unclassified)
+├── processed/                   # M3 archived raw inputs after successful extraction
+├── domains/<domain>/            # M3 vault: wiki/ atomic notes + MOCs, storyboards/ + assets/
+├── shared/CONTEXT_INDEX.md      # M3 domain routing map (names + keywords/descriptions)
+├── state.json                   # M3 idempotent inbox content-hash registry
 ├── excluded/                    # Files listed here are logged as ignored in trajectory
 ├── prompts/
 │   ├── agent_final.md           # Video storyboard prompt
 │   ├── screenshot_final.md      # Screenshot/image note pass-1 prompt
 │   └── bundle_final.md          # Bundle pass-2 merge prompt
 ├── system-design/               # Design tokens, embedded font, component kit
-├── pipeline/                    # Headless core: events, service, schema, images, bundle, naming, markdown renderers, tui.py
+├── pipeline/                    # Headless core: events, service, schema, images, bundle, naming, inbox, wiki, renderers, tui.py
 ├── work/
 │   ├── <video_stem>/            # Video artifacts (audio, transcript, frames, chunks, storyboard, trajectory)
 │   ├── <image_stem>/            # Standalone image: items/<slug>/, items.json, trajectory.json/.md
 │   ├── <bundle_name>/           # Bundle: items/<slug>/, items_pass1.json, bundle.json, bundle_result.json, bundle_meta.json, trajectory.json/.md
-│   ├── _logs/                   # Dedupe/run logs (e.g., loose image dedupe)
+│   ├── _logs/                   # Run/dedupe logs; M3 inbox provenance under _logs/<item>/
 │   └── _jobs/                   # Service-layer job state (json) + event history (events.jsonl)
 ├── work/_outputs.json           # Output filename ownership/hash index for images/bundles
 ├── output/
@@ -223,12 +240,14 @@ Tabs:
 - **Jobs** — live queue table (Job ID, Type, Source, Status, Progress, Output), active-job progress bar, **Cancel Active Job** (sets the job's `cancel_event`; completed chunks/images/passes remain cached for resume), **Open Selected Output**, and **Refresh Jobs** (reloads persisted `work\_jobs\*.json` history).
 - **Events** — live structured event log for queued/active jobs; **Clear Event Log**.
 - **Outputs** — HTML/Markdown files under the current output directory; **Refresh Outputs** and **Open Selected Output** (opens with the OS default app).
-- **Settings** — mirrors the CLI flags: work/output/excluded dirs; video/image/bundle prompt files; output language; model override; OpenCode server URL; max width; pHash threshold; max retries; force rechunk; filename mode + slug max length; Whisper model/device; sample FPS; chunk mode/threshold/seconds/overlap; skip prep. **Apply & Refresh Tables** reloads job/output tables from the configured directories.
+- **Inbox** — **Scan Inbox** lists discovered inbox items with routing guess, new/modified/unchanged status and SHA-256 prefix; **Process Inbox** queues an inbox pass on the shared sequential worker (progress + live events + cancellation via **Cancel Active Job**); **Open Hub** opens the hub root.
+- **Wiki** — domain-filtered table of wiki notes + MOC indexes, raw Markdown preview, **Refresh Wiki**, and **Open Selected Note**.
+- **Settings** — mirrors the CLI flags: work/output/excluded dirs; video/image/bundle prompt files; output language; model override; OpenCode server URL; max width; pHash threshold; max retries; force rechunk; filename mode + slug max length; knowledge hub root; inbox/processed/domains/shared/state paths; fallback domain; MOC threshold; archive/force switches; Whisper model/device; sample FPS; chunk mode/threshold/seconds/overlap; skip prep. **Apply & Refresh Tables** reloads job/output/inbox/wiki tables from the configured directories.
 
 Notes:
-- The TUI only builds `VideoJobRequest` / `ImageJobRequest` / `BundleJobRequest` objects and calls the service layer with `quiet=True` (so pipeline log lines never corrupt the Textual screen). Job state and event streams are persisted in `work\_jobs\<job_id>.json` and `.events.jsonl`.
+- The TUI only builds `VideoJobRequest` / `ImageJobRequest` / `BundleJobRequest` / `InboxRequest` objects and calls the service/inbox layer with `quiet=True` (so pipeline log lines never corrupt the Textual screen). Job state and event streams are persisted in `work\_jobs\<job_id>.json` and `.events.jsonl`; inbox provenance lives in `work\_logs\<item>\`.
 - `Ctrl+Q` quits. If the app closes while a job is active, its `cancel_event` is set; caches make the next run resumable.
-- TUI v0.1 does not include Inbox/Wiki screens yet; those arrive with M3.
+- Inbox processing can also be run headlessly via `python -m pipeline inbox` (suitable for Windows Task Scheduler).
 
 ### Scenario G: Screenshot / Image Notes (Per-File Mode)
 
@@ -285,6 +304,59 @@ Two-pass behavior:
 4. **M2 scope:** image bundles only. Video files inside bundle subfolders are ignored with a logged warning; loose top-level videos still use the existing storyboard pipeline. HTML bundle output is deferred.
 5. Content filename collisions get `-2`, `-3` suffixes through `work\_outputs.json`; rerunning after a title change removes the previous generated file if unmodified and keeps/logs it if you edited it.
 
+### Scenario I: Periodic Inbox Processor & Obsidian Wiki (`python -m pipeline inbox`)
+
+Scaffold a knowledge hub (defaults to the current directory as hub root):
+
+```powershell
+python -m pipeline inbox --init
+# Optionally seed CONTEXT_INDEX.md with chosen domains:
+python -m pipeline inbox --init --domain backend-development --domain video-production
+```
+
+Drop raw captures into the inbox:
+
+```text
+inbox/
+├── backend-development/
+│   ├── api-talk.mp4             # explicit domain -> video storyboard + wiki notes
+│   ├── screenshot.png           # explicit domain -> image extraction -> wiki notes
+│   └── fastapi-topic/           # immediate folder with images -> bundle merge -> wiki notes
+└── unclassified/
+    └── fastapi-overview.png     # auto-classified using shared/CONTEXT_INDEX.md keywords
+```
+
+Preview and run:
+
+```powershell
+python -m pipeline inbox --dry-run
+python -m pipeline inbox --attach "http://127.0.0.1:4096"
+# Scheduled/forced variants:
+python -m pipeline inbox --force --output-language es
+python -m pipeline inbox --no-archive
+```
+
+What happens:
+1. **Discovery + hashing** — Supported videos/images and image-bundle folders are discovered; files use SHA-256 and bundle folders use a deterministic tree hash. `state.json` skips completed items with an unchanged hash, and reprocesses new or modified items in place (no duplicate wiki notes).
+2. **Domain routing** — `inbox/<domain>/...` routes explicitly. Loose `inbox/` files and `inbox/unclassified/...` are scored against domain names/descriptions/keywords in `shared/CONTEXT_INDEX.md` (filename/explicit path first, then extracted titles, summaries and tags); unmatched items fall back to `--default-domain` (`unclassified` by default).
+3. **Extraction** — Videos reuse the full storyboard pipeline (ffmpeg/Whisper/chunking/OpenCode); images reuse per-image vision extraction; folders reuse two-pass bundle synthesis. All artifacts live under hidden provenance `work\_logs\<item>\` (`trajectory.json`, extraction `events.jsonl`, `run.json`, staging output/work files).
+4. **Wiki synthesis** — Each extracted takeaway becomes/updates an atomic note `domains\<domain>\wiki\<Note Title>.md` (sanitized title used as filename so `[[wikilinks]]` resolve without aliases). Same-title updates union tags/key points/sources/storyboards; colliding user-authored notes are preserved and generated notes receive a numbered title like `Title (2)`.
+5. **Linking + MOC** — Generated notes in the same domain are scored by shared tags and title tokens; valid reciprocal links appear under `## Related`. When a tag appears on at least `--moc-min-notes` (5) generated notes, `MOC - <tag>.md` indexes them (excluded from note counts and related links). User notes remain valid link targets and are never rewritten.
+6. **Companion storyboards** — Videos render to `domains\<domain>\storyboards\<stem>.html` with frames under `storyboards\assets\<stem>\`; wiki notes link `[Open Visual Storyboard](../storyboards/<stem>.html)` and the HTML gets a `#wiki-links` backlink section.
+7. **Archive + state** — Completed raw inputs move to `processed\<domain>\...` (relative paths preserved; collisions get `-<hash8>` suffixes; identical re-drops are removed only when the archived copy matches byte-for-byte). State records hashes, source/processed paths, domain/routing, note titles, storyboard and log paths.
+8. **Events** — Add `--events-jsonl` for `inbox_scan_completed`, `inbox_item_started`/`inbox_item_completed`/`inbox_item_skipped`/`inbox_item_planned`/`inbox_item_failed`, `inbox_domain_routed`, `wiki_note_written`, `wiki_storyboard_linked`, `wiki_synced`, `inbox_run_completed`, `inbox_cancelled`, plus wrapped extraction events tagged with `item`. The CLI exits non-zero if any item failed.
+
+Example scheduled task (Windows PowerShell; adjust activation/venv and server URL):
+
+```powershell
+schtasks /Create /TN "StoryboardInbox" /SC HOUR 1 /F /TR "powershell -NoProfile -Command `"cd 'C:\path\to\video-storyboard-studio'; & '.\.venv\Scripts\python.exe' -m pipeline inbox --attach 'http://127.0.0.1:4096'`""
+```
+
+Inbox CLI reference (`python -m pipeline inbox`):
+- `--root` (default `.`), `--inbox-dir` (`inbox`), `--processed-dir` (`processed`), `--domains-dir` (`domains`), `--shared-dir` (`shared`), `--work-dir` (`work`), `--state-file` (`state.json`); relative paths resolve under `--root` (absolute paths are used as-is).
+- `--init`, `--domain` (repeatable for starter index), `--dry-run`, `--force`, `--no-archive`, `--moc-min-notes` (5), `--default-domain` (`unclassified`).
+- Extraction flags mirror the main CLI: `--prompt-file`, `--image-prompt-file`, `--bundle-prompt-file`, `--excluded-dir`, `--output-language`, `--model`, `--attach`, `--whisper-model`, `--device`, `--sample-fps`, `--hash-threshold`, `--max-width`, `--skip-prep`, `--chunk-mode`, `--chunk-threshold-seconds`, `--chunk-seconds`, `--chunk-overlap-seconds`, `--max-retries`, `--force-rechunk`, `--filename-mode`, `--slug-max-length`, `--quiet`, `--events-jsonl`.
+
 ---
 
 ## 5. CLI Reference (`build_storyboard.py`)
@@ -323,11 +395,13 @@ Two-pass behavior:
 
 ## 5b. Headless Core, Job Service & Structured Events
 
-For UI integrations (future Textual TUI / local web UI), the same pipeline is available without parsing human log text:
+For UI integrations (Textual TUI, local web UI, inbox automation), the same pipeline is available without parsing human log text:
 
 * **`--events-jsonl`** prints one JSON object per line on stdout with `event`, `ts`, and fields such as `kind`, `video_file`/`source`/`bundle`, `chunk`, `attempt`, `items`, `moments`, `html_path`/`md_path`, `error`. Video lifecycle events include `run_started`, `prep_reused`/`prep_started`/`prep_completed`, `single_shot_attempt`/`single_shot_completed`/`single_shot_failed`, `chunk_plan`, `chunk_reused`/`chunk_cache_stale`/`chunk_attempt`/`chunk_attempt_failed`/`chunk_completed`, `fallback_to_chunking`, `artifacts_written`, `run_completed`, `run_cancelled`, and `run_failed`. Image/bundle flows add `image_prepare_started`/`image_prepare_completed`, `image_extraction_attempt`/`image_extraction_completed`/`image_extraction_failed`, `image_reused`/`image_cache_stale`/`image_cache_invalid`, `image_duplicate_skipped`, `bundle_plan`, `bundle_pass1_item_done`/`bundle_pass1_completed`, `bundle_pass2_attempt`/`bundle_pass2_completed`/`bundle_pass2_failed`, `bundle_reused`/`bundle_cache_stale`, `bundle_no_items`, `bundle_unsupported_input`, plus the common `artifacts_written`/`run_completed`/`run_cancelled`/`run_failed`.
 * **`pipeline/service.py`** exposes `VideoJobRequest` (`run_job`/`run_video`), `ImageJobRequest` (`run_image_job`), `BundleJobRequest` (`run_bundle_job`), `list_inputs`, `list_bundle_dirs`, `list_prepared_work`, `job_status`, `list_jobs`, `job_events`, and `cancel_event` support (threading.Event, checked between chunks/images/passes; completed caches remain resumable). Job state is stored in `work/_jobs/<job_id>.json` and event history in `work/_jobs/<job_id>.events.jsonl`. Returned results include `job_id` and output paths (`html_path` or `md_path`, `bundle_json_path`, `trajectory_path`). Service runners accept `quiet=True` to suppress human/JSONL stdout while still delivering events to `emit` callbacks (used by the TUI).
 * **`pipeline/schema.py`** defines the versioned normalized item contract shared by video moments and `image_note` items (`kind`, `source`, `summary`, `sub_points`, `timestamp`, `seconds`, `captured_at`, `asset`, `language`, `tags`, ...) plus the bundle document contract (`BUNDLE_ITEM_FIELDS`/`BUNDLE_DOCUMENT_FIELDS`). See `pipeline/SCHEMA.md`.
+* **`pipeline/inbox.py` + `pipeline/inbox_cli.py`** expose `InboxRequest`, `process_inbox(request, emit=..., cancel_event=...)`, `discover_inbox_items`, `classify_domain`, `load_context_index`, `load_state`/`save_state`, `init_hub`, and `move_to_archive`. Events include inbox item lifecycle, routing, wiki writes, sync, completion and failure; `cancel_event` is checked between items and forwarded into extraction pipelines. `python -m pipeline inbox` is the scheduler-friendly CLI.
+* **`pipeline/wiki.py`** exposes `WikiStore` (`upsert_note`, `rebuild_links`, `update_mocs`, `sync`, `list_notes`, `list_all_notes`), `parse_wiki_note`, `render_wiki_note`/`render_moc_note`, and `inject_storyboard_wiki_links`. It is deterministic/local so wiki updates are idempotent and versionable.
 
 ---
 
@@ -344,3 +418,9 @@ For UI integrations (future Textual TUI / local web UI), the same pipeline is av
 * **Bundle warnings about video files:** M2 bundles are images-only. Video files inside bundle subfolders are skipped with an `bundle_unsupported_input` event/warning; loose top-level videos still process normally as HTML storyboards.
 * **Image with multiple takeaways:** A dense screenshot may produce multiple `items`; the per-image Markdown renders one `##` section per item and adds `categories:` frontmatter when categories differ. Empty `items` lists are allowed and produce a minimal note.
 * **Paths with special characters / line continuation in PowerShell:** Use the backtick `` ` `` only at the end of a line as a line-continuation character, and quote URLs such as `--attach "http://127.0.0.1:4096"`.
+* **Inbox item is skipped unexpectedly:** State is content-hash based (`state.json`). Unchanged SHA-256 content is intentionally skipped; use `python -m pipeline inbox --force` to reprocess anyway. For bundle folders the hash covers all nested files.
+* **Inbox item landed in the wrong domain:** Put it under `inbox/<domain>/...` for explicit routing, or add matching keywords for that domain in `shared/CONTEXT_INDEX.md`; use `--default-domain` to change the fallback. Inspect `inbox_domain_routed` events and `state.json` to verify.
+* **No MOC note appears:** MOCs are generated when a tag appears on at least `--moc-min-notes` (default 5) generated notes. Check frontmatter `tags:` on generated wiki notes and the `wiki_synced` event/tool output; MOC files are named `MOC - <tag>.md`.
+* **A wiki note looks stale or has an old link:** Re-run `python -m pipeline inbox --force` (or delete the item's entry in `state.json`) to reprocess it; links and MOC indexes are rebuilt automatically at the end of each inbox pass (`wiki_synced` event). In the TUI, **Refresh Wiki** reloads the table/preview after a pass.
+* **Inbox raw file was not archived:** Archiving only happens after successful extraction and wiki write. Failed items remain in `inbox/` with error details in `work\_logs\<item>\run.json`; `--no-archive` intentionally leaves successful inputs in place.
+* **Obsidian wikilinks in generated notes:** Generated file names equal sanitized frontmatter titles, so `[[Note Title]]` resolves without aliases. Invalid filename characters (`<>:"/\|?*#^[]`) are replaced with spaces; colliding user notes are never overwritten — the generated note gets a numbered title such as `Note Title (2)`. External/user notes participate as link targets but are never rewritten.
