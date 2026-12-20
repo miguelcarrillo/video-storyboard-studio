@@ -39,6 +39,7 @@ video-storyboard-studio/
 ├── prompts/
 │   └── agent_final.md           # Production prompt rules for OpenCode JSON output
 ├── system-design/               # Design tokens, embedded font, component kit
+├── pipeline/                    # Headless core: events, job service, normalized schema
 ├── work/
 │   └── <video_stem>/
 │       ├── audio.wav            # Extracted 16kHz mono audio
@@ -224,6 +225,17 @@ python -m unittest discover -v
 | `--model` | `None` | Optional OpenCode model override |
 | `--attach` / `--server` | `None` | URL of running `opencode serve` instance (e.g., `http://127.0.0.1:4096`) |
 | `--skip-prep` | `False` | Reuse existing `transcript.json` and `candidate_frames.json` |
+| `--events-jsonl` | `False` | Emit structured progress events as JSON lines on stdout (human logs suppressed) |
+
+---
+
+## 5b. Headless Core, Job Service & Structured Events
+
+For UI integrations (future Textual TUI / local web UI), the same pipeline is available without parsing human log text:
+
+* **`--events-jsonl`** prints one JSON object per line on stdout with `event`, `ts`, and fields such as `video_file`, `chunk`, `attempt`, `moments`, `html_path`, `error`. Lifecycle events include `run_started`, `prep_reused`/`prep_started`/`prep_completed`, `single_shot_attempt`/`single_shot_completed`/`single_shot_failed`, `chunk_plan`, `chunk_reused`/`chunk_cache_stale`/`chunk_attempt`/`chunk_attempt_failed`/`chunk_completed`, `fallback_to_chunking`, `artifacts_written`, `run_completed`, `run_cancelled`, and `run_failed`.
+* **`pipeline/service.py`** exposes `VideoJobRequest`, `run_job`/`run_video`, `list_inputs`, `list_prepared_work`, `job_status`, `list_jobs`, `job_events`, and `cancel_event` support (threading.Event, checked between chunks/attempts; completed chunk caches remain resumable). Job state is stored in `work/_jobs/<job_id>.json` and event history in `work/_jobs/<job_id>.events.jsonl`.
+* **`pipeline/schema.py`** defines the versioned normalized item contract shared by video moments and future image/screenshot notes (`kind`, `source`, `summary`, `sub_points`, `timestamp`, `seconds`, `captured_at`, `asset`, `language`, `tags`, ...). See `pipeline/SCHEMA.md`.
 
 ---
 

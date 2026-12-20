@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -17,24 +18,24 @@ import imagehash
 from faster_whisper import WhisperModel
 from PIL import Image
 
+from pipeline.events import EventCallback, Reporter
+from pipeline.schema import ALLOWED_CATEGORIES, SUPPORTED_LANGUAGES, normalize_category
+
 PIPELINE_VERSION = "1.0.0"
 CHUNK_CACHE_VERSION = 2
 MAX_OVERALL_SUMMARY_CHARS = 600
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi"}
 
-ALLOWED_CATEGORIES = {
-    "Concept",
-    "Definition",
-    "Process/Workflow",
-    "Instructions",
-    "Pitfall",
-    "Comparison",
-    "Reference/Bibliography",
-    "Diagram",
-}
 
-SUPPORTED_LANGUAGES = ("en", "es")
+class PipelineCancelled(RuntimeError):
+    """Raised when a running job is cancelled between pipeline steps."""
+
+
+def check_cancelled(cancel_event: threading.Event | None, stage: str = "") -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        suffix = f" ({stage})" if stage else ""
+        raise PipelineCancelled(f"Pipeline cancelled{suffix}.")
 
 LANGUAGE_PROMPTS = {
     "en": (
@@ -310,14 +311,6 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
     if last_error is not None:
         raise last_error
     raise ValueError("No JSON object found in response.")
-
-
-def normalize_category(raw_cat: object) -> str:
-    if isinstance(raw_cat, str):
-        for allowed in ALLOWED_CATEGORIES:
-            if raw_cat.strip().lower() == allowed.lower():
-                return allowed
-    return "Concept"
 
 
 def build_agent_prompt(
@@ -1019,9 +1012,13 @@ def run_single_shot(
     attach: str | None,
     max_retries: int,
     output_language: str = "en",
+    reporter: Reporter | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    reporter = reporter or Reporter()
     last_err: str | None = None
     for attempt in range(max_retries + 1):
+        check_cancelled(cancel_event, "before single-shot attempt")
         prompt = build_agent_prompt(
             base_instructions=base_instructions,
             video_name=video_name,
@@ -1033,23 +1030,41 @@ def run_single_shot(
             repair_error=last_err,
             output_language=output_language,
         )
-        print(f"[{stem}] Single-shot OpenCode (attempt {attempt + 1}/{max_retries + 1})...")
+        reporter.log(
+            f"[{stem}] Single-shot OpenCode (attempt {attempt + 1}/{max_retries + 1})...",
+            event="single_shot_attempt",
+            video_file=video_name,
+            attempt=attempt + 1,
+            max_attempts=max_retries + 1,
+        )
         try:
             raw = invoke_opencode(prompt, run_dir=v_dir, workdir=Path.cwd(), model=model, attach=attach)
             (v_dir / f"raw_attempt_{attempt}.txt").write_text(raw, encoding="utf-8")
             parsed = extract_json_object(raw)
-            return validate_and_split(
+            result = validate_and_split(
                 parsed=parsed,
                 valid_frames=valid_frames,
                 fallback_title=stem,
                 video_name=video_name,
                 excluded_files=excluded_files,
             )
-        except FileNotFoundError:
+            reporter.event(
+                "single_shot_completed",
+                video_file=video_name,
+                moments=len(result[0]["moments"]),
+            )
+            return result
+        except (FileNotFoundError, PipelineCancelled):
             raise
         except Exception as exc:
             last_err = str(exc)
-            print(f"[{stem}] Single-shot failed on attempt {attempt + 1}: {last_err}")
+            reporter.log(
+                f"[{stem}] Single-shot failed on attempt {attempt + 1}: {last_err}",
+                event="single_shot_failed",
+                video_file=video_name,
+                attempt=attempt + 1,
+                error=last_err,
+            )
     raise RuntimeError(last_err or "Single-shot OpenCode failed.")
 
 
@@ -1070,7 +1085,10 @@ def run_chunked(
     max_retries: int,
     output_language: str = "en",
     force_rechunk: bool = False,
+    reporter: Reporter | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    reporter = reporter or Reporter()
     duration = estimate_duration(transcript, frames)
     windows = build_time_windows(duration, chunk_sec=chunk_sec, overlap_sec=overlap_sec)
     chunks_dir = v_dir / "chunks"
@@ -1078,19 +1096,33 @@ def run_chunked(
     language = output_language if output_language in SUPPORTED_LANGUAGES else "en"
     prompt_sha = hashlib.sha256(base_instructions.encode("utf-8")).hexdigest()
 
-    print(f"[{stem}] Processing {len(windows)} time window(s) (~{duration:.0f}s total, chunk={chunk_sec}s, overlap={overlap_sec}s)...")
+    reporter.log(
+        f"[{stem}] Processing {len(windows)} time window(s) (~{duration:.0f}s total, chunk={chunk_sec}s, overlap={overlap_sec}s)...",
+        event="chunk_plan",
+        video_file=video_name,
+        total_windows=len(windows),
+        duration_sec=round(duration, 2),
+        chunk_sec=chunk_sec,
+        overlap_sec=overlap_sec,
+    )
     chunk_pairs: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
 
     for idx, (w_start, w_end) in enumerate(windows, start=1):
         # duration <= 0 produces an open-ended window; keep labels/prompt values finite.
         end_for_label = w_end if math.isfinite(w_end) else max(duration, w_start)
         label = f"chunk_{idx:02d}_{format_mmss(w_start).replace(':', '')}-{format_mmss(end_for_label).replace(':', '')}"
+        check_cancelled(cancel_event, f"before {label}")
         cached_parsed = chunks_dir / f"{label}.json"
         cached_meta = chunks_dir / f"{label}.meta.json"
 
         win_transcript, win_frames = slice_for_window(transcript, frames, w_start, w_end)
         if not win_transcript and not win_frames:
-            print(f"[{stem}] Skipping empty {label}.")
+            reporter.log(
+                f"[{stem}] Skipping empty {label}.",
+                event="chunk_skipped",
+                video_file=video_name,
+                chunk=label,
+            )
             continue
 
         fingerprint = chunk_fingerprint(
@@ -1122,14 +1154,36 @@ def run_chunked(
                         excluded_files=excluded_files,
                     )
                     chunk_pairs.append((label, sb_cached, tr_cached))
-                    print(f"[{stem}] Reused cached {label} ({len(sb_cached['moments'])} moments).")
+                    reporter.log(
+                        f"[{stem}] Reused cached {label} ({len(sb_cached['moments'])} moments).",
+                        event="chunk_reused",
+                        video_file=video_name,
+                        chunk=label,
+                        moments=len(sb_cached["moments"]),
+                    )
                     continue
                 except Exception as exc:
-                    print(f"[{stem}] Cached {label} invalid ({exc}); regenerating.")
+                    reporter.log(
+                        f"[{stem}] Cached {label} invalid ({exc}); regenerating.",
+                        event="chunk_cache_invalid",
+                        video_file=video_name,
+                        chunk=label,
+                        error=str(exc),
+                    )
             else:
-                print(f"[{stem}] Cache stale for {label} (prompt/language/model/window/input changed); regenerating.")
+                reporter.log(
+                    f"[{stem}] Cache stale for {label} (prompt/language/model/window/input changed); regenerating.",
+                    event="chunk_cache_stale",
+                    video_file=video_name,
+                    chunk=label,
+                )
         elif force_rechunk and cached_parsed.exists():
-            print(f"[{stem}] --force-rechunk: ignoring cached {label}.")
+            reporter.log(
+                f"[{stem}] --force-rechunk: ignoring cached {label}.",
+                event="chunk_force_rechunk",
+                video_file=video_name,
+                chunk=label,
+            )
 
         win_info = {
             "chunk_index": idx,
@@ -1144,6 +1198,7 @@ def run_chunked(
         parsed: dict[str, Any] | None = None
 
         for attempt in range(max_retries + 1):
+            check_cancelled(cancel_event, f"before {label} attempt {attempt + 1}")
             prompt = build_agent_prompt(
                 base_instructions=base_instructions,
                 video_name=video_name,
@@ -1155,7 +1210,15 @@ def run_chunked(
                 repair_error=last_err,
                 output_language=language,
             )
-            print(f"[{stem}] {label} ({win_info['window_label']}) attempt {attempt + 1}/{max_retries + 1}...")
+            reporter.log(
+                f"[{stem}] {label} ({win_info['window_label']}) attempt {attempt + 1}/{max_retries + 1}...",
+                event="chunk_attempt",
+                video_file=video_name,
+                chunk=label,
+                attempt=attempt + 1,
+                max_attempts=max_retries + 1,
+                window_label=win_info["window_label"],
+            )
             try:
                 raw = invoke_opencode(prompt, run_dir=chunks_dir, workdir=Path.cwd(), model=model, attach=attach)
                 (chunks_dir / f"{label}_raw_attempt_{attempt}.txt").write_text(raw, encoding="utf-8")
@@ -1168,11 +1231,18 @@ def run_chunked(
                     excluded_files=excluded_files,
                 )
                 break
-            except FileNotFoundError:
+            except (FileNotFoundError, PipelineCancelled):
                 raise
             except Exception as exc:
                 last_err = str(exc)
-                print(f"[{stem}] {label} attempt {attempt + 1} failed: {last_err}")
+                reporter.log(
+                    f"[{stem}] {label} attempt {attempt + 1} failed: {last_err}",
+                    event="chunk_attempt_failed",
+                    video_file=video_name,
+                    chunk=label,
+                    attempt=attempt + 1,
+                    error=last_err,
+                )
 
         if sb is None or tr is None or parsed is None:
             raise RuntimeError(f"[{stem}] Failed on {label}: {last_err}")
@@ -1195,6 +1265,13 @@ def run_chunked(
         }
         cached_meta.write_text(json.dumps(cache_meta, ensure_ascii=False, indent=2), encoding="utf-8")
         chunk_pairs.append((label, sb, tr))
+        reporter.event(
+            "chunk_completed",
+            video_file=video_name,
+            chunk=label,
+            moments=len(sb["moments"]),
+            window_label=win_info["window_label"],
+        )
 
     return merge_chunk_results(
         chunk_pairs=chunk_pairs,
@@ -1225,75 +1302,78 @@ def process_video(
     max_retries: int = 2,
     output_language: str = "en",
     force_rechunk: bool = False,
-) -> None:
+    emit: EventCallback | None = None,
+    cancel_event: threading.Event | None = None,
+    events_jsonl: bool = False,
+) -> dict[str, Any]:
+    reporter = Reporter(emit=emit, jsonl=events_jsonl)
+    started_at = datetime.now()
     stem = video_path.stem
-    v_dir = work_root / stem
-    frames_dir = v_dir / "frames"
-    wav_path = v_dir / "audio.wav"
-    transcript_path = v_dir / "transcript.json"
-    frames_json_path = v_dir / "candidate_frames.json"
-    v_dir.mkdir(parents=True, exist_ok=True)
-    output_root.mkdir(parents=True, exist_ok=True)
+    language = output_language if output_language in SUPPORTED_LANGUAGES else "en"
+    reporter.event(
+        "run_started",
+        video_file=video_path.name,
+        stem=stem,
+        output_language=language,
+        chunk_mode=chunk_mode,
+        force_rechunk=force_rechunk,
+    )
 
-    if skip_prep and transcript_path.exists() and frames_json_path.exists():
-        transcript = json.loads(transcript_path.read_text(encoding="utf-8"))
-        frames = json.loads(frames_json_path.read_text(encoding="utf-8"))
-        print(f"[{stem}] Reusing cached transcript & {len(frames)} frames.")
-    else:
-        print(f"[{stem}] Extracting audio & deduplicated frames (fps={sample_fps}, diff>={hash_threshold})...")
-        extract_audio(video_path, wav_path)
-        frames = extract_candidate_frames(video_path, frames_dir, sample_fps=sample_fps, hash_threshold=hash_threshold, max_width=max_width)
-        print(f"[{stem}] Transcribing audio with faster-whisper ({whisper_model}, {device})...")
-        transcript = transcribe_audio(wav_path, model_size=whisper_model, device=device)
-        transcript_path.write_text(json.dumps(transcript, ensure_ascii=False, indent=2), encoding="utf-8")
-        frames_json_path.write_text(json.dumps(frames, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        check_cancelled(cancel_event, "before preparation")
+        v_dir = work_root / stem
+        frames_dir = v_dir / "frames"
+        wav_path = v_dir / "audio.wav"
+        transcript_path = v_dir / "transcript.json"
+        frames_json_path = v_dir / "candidate_frames.json"
+        v_dir.mkdir(parents=True, exist_ok=True)
+        output_root.mkdir(parents=True, exist_ok=True)
 
-    valid_frames = {f["file"] for f in frames}
-    duration = estimate_duration(transcript, frames)
-    use_chunks_initially = (chunk_mode == "on") or (chunk_mode == "auto" and duration >= chunk_threshold_sec)
-
-    if use_chunks_initially:
-        storyboard, trajectory = run_chunked(
-            stem=stem,
-            video_name=video_path.name,
-            frames_dir=frames_dir,
-            v_dir=v_dir,
-            excluded_files=excluded_files,
-            transcript=transcript,
-            frames=frames,
-            valid_frames=valid_frames,
-            base_instructions=base_instructions,
-            chunk_sec=chunk_sec,
-            overlap_sec=overlap_sec,
-            model=model,
-            attach=attach,
-            max_retries=max_retries,
-            output_language=output_language,
-            force_rechunk=force_rechunk,
-        )
-    else:
-        try:
-            storyboard, trajectory = run_single_shot(
-                stem=stem,
-                video_name=video_path.name,
-                frames_dir=frames_dir,
-                v_dir=v_dir,
-                excluded_files=excluded_files,
-                transcript=transcript,
-                frames=frames,
-                valid_frames=valid_frames,
-                base_instructions=base_instructions,
-                model=model,
-                attach=attach,
-                max_retries=max_retries,
-                output_language=output_language,
+        if skip_prep and transcript_path.exists() and frames_json_path.exists():
+            transcript = json.loads(transcript_path.read_text(encoding="utf-8"))
+            frames = json.loads(frames_json_path.read_text(encoding="utf-8"))
+            reporter.log(
+                f"[{stem}] Reusing cached transcript & {len(frames)} frames.",
+                event="prep_reused",
+                video_file=video_path.name,
+                transcript_segments=len(transcript),
+                frames=len(frames),
             )
-        except FileNotFoundError:
-            raise
-        except Exception as exc:
-            if chunk_mode == "off":
-                raise RuntimeError(f"[{stem}] Could not produce valid storyboard JSON: {exc}") from exc
-            print(f"[{stem}] Single-shot failed ({exc}); falling back to time-window chunking...")
+        else:
+            reporter.log(
+                f"[{stem}] Extracting audio & deduplicated frames (fps={sample_fps}, diff>={hash_threshold})...",
+                event="prep_started",
+                video_file=video_path.name,
+                sample_fps=sample_fps,
+                hash_threshold=hash_threshold,
+            )
+            extract_audio(video_path, wav_path)
+            check_cancelled(cancel_event, "after audio extraction")
+            frames = extract_candidate_frames(video_path, frames_dir, sample_fps=sample_fps, hash_threshold=hash_threshold, max_width=max_width)
+            reporter.log(
+                f"[{stem}] Transcribing audio with faster-whisper ({whisper_model}, {device})...",
+                event="transcribe_started",
+                video_file=video_path.name,
+                whisper_model=whisper_model,
+                device=device,
+            )
+            transcript = transcribe_audio(wav_path, model_size=whisper_model, device=device)
+            check_cancelled(cancel_event, "after transcription")
+            transcript_path.write_text(json.dumps(transcript, ensure_ascii=False, indent=2), encoding="utf-8")
+            frames_json_path.write_text(json.dumps(frames, ensure_ascii=False, indent=2), encoding="utf-8")
+            reporter.event(
+                "prep_completed",
+                video_file=video_path.name,
+                transcript_segments=len(transcript),
+                frames=len(frames),
+            )
+
+        valid_frames = {f["file"] for f in frames}
+        duration = estimate_duration(transcript, frames)
+        use_chunks_initially = (chunk_mode == "on") or (chunk_mode == "auto" and duration >= chunk_threshold_sec)
+
+        check_cancelled(cancel_event, "before synthesis")
+        if use_chunks_initially:
             storyboard, trajectory = run_chunked(
                 stem=stem,
                 video_name=video_path.name,
@@ -1309,31 +1389,121 @@ def process_video(
                 model=model,
                 attach=attach,
                 max_retries=max_retries,
-                output_language=output_language,
+                output_language=language,
                 force_rechunk=force_rechunk,
+                reporter=reporter,
+                cancel_event=cancel_event,
             )
+        else:
+            try:
+                storyboard, trajectory = run_single_shot(
+                    stem=stem,
+                    video_name=video_path.name,
+                    frames_dir=frames_dir,
+                    v_dir=v_dir,
+                    excluded_files=excluded_files,
+                    transcript=transcript,
+                    frames=frames,
+                    valid_frames=valid_frames,
+                    base_instructions=base_instructions,
+                    model=model,
+                    attach=attach,
+                    max_retries=max_retries,
+                    output_language=language,
+                    reporter=reporter,
+                    cancel_event=cancel_event,
+                )
+            except (FileNotFoundError, PipelineCancelled):
+                raise
+            except Exception as exc:
+                if chunk_mode == "off":
+                    raise RuntimeError(f"[{stem}] Could not produce valid storyboard JSON: {exc}") from exc
+                reporter.log(
+                    f"[{stem}] Single-shot failed ({exc}); falling back to time-window chunking...",
+                    event="fallback_to_chunking",
+                    video_file=video_path.name,
+                    reason=str(exc),
+                )
+                storyboard, trajectory = run_chunked(
+                    stem=stem,
+                    video_name=video_path.name,
+                    frames_dir=frames_dir,
+                    v_dir=v_dir,
+                    excluded_files=excluded_files,
+                    transcript=transcript,
+                    frames=frames,
+                    valid_frames=valid_frames,
+                    base_instructions=base_instructions,
+                    chunk_sec=chunk_sec,
+                    overlap_sec=overlap_sec,
+                    model=model,
+                    attach=attach,
+                    max_retries=max_retries,
+                    output_language=language,
+                    force_rechunk=force_rechunk,
+                    reporter=reporter,
+                    cancel_event=cancel_event,
+                )
 
-    trajectory["pipeline_version"] = PIPELINE_VERSION
-    trajectory["output_language"] = output_language if output_language in SUPPORTED_LANGUAGES else "en"
-    trajectory["prompt_sha256"] = hashlib.sha256(base_instructions.encode("utf-8")).hexdigest()
-    trajectory["model"] = model
-    trajectory["chunk_mode"] = chunk_mode
+        trajectory["pipeline_version"] = PIPELINE_VERSION
+        trajectory["output_language"] = language
+        trajectory["prompt_sha256"] = hashlib.sha256(base_instructions.encode("utf-8")).hexdigest()
+        trajectory["model"] = model
+        trajectory["chunk_mode"] = chunk_mode
 
-    (v_dir / "storyboard.json").write_text(json.dumps(storyboard, ensure_ascii=False, indent=2), encoding="utf-8")
-    (v_dir / "trajectory.json").write_text(json.dumps(trajectory, ensure_ascii=False, indent=2), encoding="utf-8")
-    (v_dir / "trajectory.md").write_text(render_trajectory_md(storyboard["video_title"], trajectory), encoding="utf-8")
+        storyboard_path = v_dir / "storyboard.json"
+        trajectory_path = v_dir / "trajectory.json"
+        storyboard_path.write_text(json.dumps(storyboard, ensure_ascii=False, indent=2), encoding="utf-8")
+        trajectory_path.write_text(json.dumps(trajectory, ensure_ascii=False, indent=2), encoding="utf-8")
+        (v_dir / "trajectory.md").write_text(render_trajectory_md(storyboard["video_title"], trajectory), encoding="utf-8")
 
-    out_html = output_root / f"{stem}.html"
-    try:
-        frames_rel_prefix = Path(os.path.relpath(frames_dir.resolve(), output_root.resolve())).as_posix()
-    except ValueError:
-        # Different drives on Windows: fall back to an absolute file URI.
-        frames_rel_prefix = frames_dir.resolve().as_uri()
-    out_html.write_text(
-        render_storyboard_html(storyboard, frames_rel_prefix=frames_rel_prefix, output_language=output_language),
-        encoding="utf-8",
-    )
-    print(f"[{stem}] Done -> {out_html} ({len(storyboard['moments'])} moments) [{output_language}]")
+        out_html = output_root / f"{stem}.html"
+        try:
+            frames_rel_prefix = Path(os.path.relpath(frames_dir.resolve(), output_root.resolve())).as_posix()
+        except ValueError:
+            # Different drives on Windows: fall back to an absolute file URI.
+            frames_rel_prefix = frames_dir.resolve().as_uri()
+        out_html.write_text(
+            render_storyboard_html(storyboard, frames_rel_prefix=frames_rel_prefix, output_language=language),
+            encoding="utf-8",
+        )
+
+        result = {
+            "video_file": video_path.name,
+            "stem": stem,
+            "html_path": str(out_html),
+            "storyboard_path": str(storyboard_path),
+            "trajectory_path": str(trajectory_path),
+            "moments": len(storyboard["moments"]),
+            "output_language": language,
+        }
+        elapsed = round((datetime.now() - started_at).total_seconds(), 2)
+        reporter.event(
+            "artifacts_written",
+            video_file=video_path.name,
+            stem=stem,
+            html_path=str(out_html),
+            storyboard_path=str(storyboard_path),
+            trajectory_path=str(trajectory_path),
+            moments=len(storyboard["moments"]),
+        )
+        reporter.log(
+            f"[{stem}] Done -> {out_html} ({len(storyboard['moments'])} moments) [{language}]",
+            event="run_completed",
+            video_file=video_path.name,
+            stem=stem,
+            html_path=str(out_html),
+            moments=len(storyboard["moments"]),
+            output_language=language,
+            elapsed_sec=elapsed,
+        )
+        return result
+    except PipelineCancelled as exc:
+        reporter.event("run_cancelled", video_file=video_path.name, stem=stem, reason=str(exc))
+        raise
+    except Exception as exc:
+        reporter.event("run_failed", video_file=video_path.name, stem=stem, error=str(exc))
+        raise
 
 
 def main() -> None:
@@ -1363,6 +1533,7 @@ def main() -> None:
     parser.add_argument("--attach", "--server", dest="attach", default=None, help="Optional running OpenCode server URL (passed as --server).")
     parser.add_argument("--skip-prep", action="store_true", help="Reuse existing transcript.json and candidate_frames.json")
     parser.add_argument("--force-rechunk", action="store_true", help="Ignore cached chunk JSON and regenerate every time window.")
+    parser.add_argument("--events-jsonl", action="store_true", help="Emit structured progress events as JSON lines on stdout (human logs suppressed).")
     args = parser.parse_args()
 
     if args.sample_fps <= 0:
@@ -1425,6 +1596,7 @@ def main() -> None:
             overlap_sec=args.chunk_overlap_seconds,
             output_language=args.output_language,
             force_rechunk=args.force_rechunk,
+            events_jsonl=args.events_jsonl,
         )
 
 

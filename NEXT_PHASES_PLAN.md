@@ -52,6 +52,16 @@ knowledge-hub/
 
 ---
 
+### Pre-M2 Foundation (✅ Completed after v1.0.0)
+* **Headless core package (`pipeline/`):**
+  * `pipeline/events.py` — structured progress events + human/JSONL reporter.
+  * `pipeline/service.py` — `VideoJobRequest`, `run_job`/`run_video`, `list_inputs`, `list_prepared_work`, persistent job state (`work/_jobs/<job_id>.json`), event history (`.events.jsonl`), and cooperative `cancel_event` cancellation between chunks.
+  * `build_storyboard.py --events-jsonl` — CLI structured event stream for UI adapters.
+* **Normalized item schema (`pipeline/schema.py` + `pipeline/SCHEMA.md`):** canonical versioned contract (`kind`, `source`, `category`, `title`, `summary`, `sub_points`, `timestamp`, `seconds`, `captured_at`, `asset`, `transcript_excerpt`, `selection_rationale`, `language`, `tags`) shared by video moments and M2 image notes, with adapters and validation.
+* **Offline tests & CI** cover schema, events, service jobs/cancellation, cache fingerprints, rendering, prompts, and merge logic.
+
+---
+
 ### Phase 2: Screenshot & Image Extraction + Subfolder Batch Bundling
 **Goal:** Extend the pipeline beyond video to process standalone screenshots and topic subfolders into clean, text-only Markdown notes—or unified multi-file bundles.
 

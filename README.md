@@ -240,6 +240,26 @@ python build_storyboard.py --output-language es
 | `--model` | `None` | Optional OpenCode model override |
 | `--attach` / `--server` | `None` | URL of a running `opencode serve` instance |
 | `--skip-prep` | `False` | Reuse cached `transcript.json` and `candidate_frames.json` |
+| `--events-jsonl` | `False` | Emit structured progress events as JSON lines on stdout (human logs suppressed) |
+
+---
+
+## Headless core (for future TUI / web UI)
+
+The CLI is a thin wrapper over a headless core designed for future Textual TUI and local web UI front ends:
+
+- **Structured events** — `--events-jsonl` prints one JSON object per line with `event`, `ts`, and payload fields (`run_started`, `prep_*`, `single_shot_*`, `chunk_plan`, `chunk_attempt`, `chunk_reused`, `chunk_completed`, `artifacts_written`, `run_completed`, `run_cancelled`, `run_failed`, ...). `pipeline/events.py` provides `Reporter` for callbacks or JSONL.
+- **Service/job layer** — `pipeline/service.py` exposes `VideoJobRequest`, `run_job` / `run_video`, `list_inputs`, `list_prepared_work`, `job_status`, `list_jobs`, and `job_events`. Each job persists state to `work/_jobs/<job_id>.json` and its event stream to `work/_jobs/<job_id>.events.jsonl`; pass a `threading.Event` as `cancel_event` to cancel between chunks (completed chunk caches remain for resume).
+- **Normalized item schema** — `pipeline/schema.py` defines the versioned canonical item contract shared by video moments and future image/screenshot notes, with adapters (`normalized_item_from_moment`) and validation (`normalize_item`). See [`pipeline/SCHEMA.md`](pipeline/SCHEMA.md).
+
+```python
+from pipeline.service import VideoJobRequest, run_job, job_status, job_events
+
+request = VideoJobRequest(video_path=..., base_instructions=..., output_language="en")
+result = run_job(request, emit=lambda event: print(event["event"]))
+state = job_status(request.work_root, result["job_id"])
+events = job_events(request.work_root, result["job_id"])
+```
 
 ---
 
@@ -288,6 +308,7 @@ video-storyboard-studio/
 │   ├── agent_final.md         # Production prompt (default)
 │   ├── agent_v1.md            # Prompt history
 │   └── agent_v2.md
+├── pipeline/                  # Headless core: events, job service, normalized item schema
 ├── system-design/             # Design tokens, font, component kit, brand assets
 ├── docs/screenshots/          # README screenshots (synthetic demo storyboard)
 ├── tests/                     # Offline unit/integration tests
@@ -298,6 +319,7 @@ video-storyboard-studio/
 ├── serve_opencode.ps1         # Helper to start local OpenCode server
 ├── USER_MANUAL.md             # Detailed usage scenarios and troubleshooting
 ├── NEXT_PHASES_PLAN.md        # Roadmap: multi-domain wiki & AI context hub
+├── ATTRIBUTION.md             # Third-party credits and notices
 ├── requirements.txt           # Python dependencies
 ├── LICENSE                    # MIT License
 └── README.md
