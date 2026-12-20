@@ -47,5 +47,9 @@ class Reporter:
             print(message, flush=True)
         self._dispatch(payload)
 
+    def forward(self, payload: dict[str, Any]) -> None:
+        """Dispatch an already-built event payload (used when wrapping another reporter)."""
+        self._dispatch(payload)
+
     def event(self, event: str, **fields: Any) -> None:
         self._dispatch(build_event(event, **fields))

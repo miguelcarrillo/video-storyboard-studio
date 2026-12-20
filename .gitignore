@@ -15,6 +15,9 @@ raw_sources/
 excluded/
 inbox/
 processed/
+domains/
+shared/
+state.json
 
 # Local tooling / secrets
 sessions.md
