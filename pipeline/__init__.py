@@ -2,3 +2,5 @@
 
 Import concrete modules explicitly, e.g. ``from pipeline.service import VideoJobRequest, run_job``.
 """
+
+PIPELINE_VERSION = "1.0.0"

@@ -18,42 +18,18 @@ import imagehash
 from faster_whisper import WhisperModel
 from PIL import Image
 
+from pipeline import PIPELINE_VERSION
+from pipeline.errors import PipelineCancelled, check_cancelled
 from pipeline.events import EventCallback, Reporter
+from pipeline.images import list_images, run_image_inputs
+from pipeline.opencode import extract_json_object, invoke_opencode
+from pipeline.prompts import LANGUAGE_RULES as LANGUAGE_PROMPTS
 from pipeline.schema import ALLOWED_CATEGORIES, SUPPORTED_LANGUAGES, normalize_category
 
-PIPELINE_VERSION = "1.0.0"
 CHUNK_CACHE_VERSION = 2
 MAX_OVERALL_SUMMARY_CHARS = 600
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi"}
-
-
-class PipelineCancelled(RuntimeError):
-    """Raised when a running job is cancelled between pipeline steps."""
-
-
-def check_cancelled(cancel_event: threading.Event | None, stage: str = "") -> None:
-    if cancel_event is not None and cancel_event.is_set():
-        suffix = f" ({stage})" if stage else ""
-        raise PipelineCancelled(f"Pipeline cancelled{suffix}.")
-
-LANGUAGE_PROMPTS = {
-    "en": (
-        "OUTPUT LANGUAGE (English): Write every human-readable text field in English "
-        "(video_title, overall_summary, each moment's title, speech_summary, sub_points, "
-        "transcript_excerpt, selection_rationale, and trajectory entries), translating and "
-        "paraphrasing source content when it is in another language. Keep JSON keys and the "
-        "allowed category values exactly as specified in English.\n"
-    ),
-    "es": (
-        "OUTPUT LANGUAGE (Spanish / Español): Write every human-readable text field in Spanish "
-        "(video_title, overall_summary, each moment's title, speech_summary, sub_points, "
-        "transcript_excerpt, selection_rationale, and trajectory entries), translating and "
-        "paraphrasing source content when it is in another language. Preserve technical terms, "
-        "code identifiers, and product names where natural. Keep JSON keys and the allowed "
-        "category values exactly as specified in English.\n"
-    ),
-}
 
 UI_TEXT = {
     "en": {
@@ -244,73 +220,6 @@ def chunk_fingerprint(
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
-
-
-def invoke_opencode(prompt_text: str, run_dir: Path, workdir: Path, model: str | None, attach: str | None) -> str:
-    exe = shutil.which("opencode")
-    if not exe:
-        raise FileNotFoundError("Could not find 'opencode' on PATH.")
-
-    run_dir.mkdir(parents=True, exist_ok=True)
-    prompt_file = run_dir / "prompt_current.md"
-    prompt_file.write_text(prompt_text, encoding="utf-8")
-
-    instruction = f"Read and follow all instructions in {prompt_file.resolve()}"
-    args = ["run", "--format", "default"]
-    if model:
-        args.extend(["--model", model])
-    if attach:
-        # The current OpenCode CLI exposes the server URL as --server (formerly --attach).
-        args.extend(["--server", attach])
-    args.append(instruction)
-
-    if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
-        inner = subprocess.list2cmdline([exe, *args])
-        comspec = os.environ.get("ComSpec", "cmd.exe")
-        cmd: list[str] | str = f'"{comspec}" /d /s /c "{inner}"'
-    else:
-        cmd = [exe, *args]
-
-    res = subprocess.run(
-        cmd,
-        cwd=str(workdir),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"opencode run failed (exit {res.returncode}):\n{res.stderr or res.stdout}")
-    return res.stdout
-
-
-def extract_json_object(raw_text: str) -> dict[str, Any]:
-    cleaned = raw_text.lstrip("\ufeff").strip()
-    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s*```$", "", cleaned)
-
-    try:
-        value = json.loads(cleaned)
-    except json.JSONDecodeError as exc:
-        last_error: json.JSONDecodeError | None = exc
-    else:
-        if isinstance(value, dict):
-            return value
-        raise ValueError("Expected a JSON object at the top level.")
-
-    decoder = json.JSONDecoder()
-    for match in re.finditer(r"\{", cleaned):
-        try:
-            value, _ = decoder.raw_decode(cleaned, match.start())
-        except json.JSONDecodeError as exc:
-            last_error = exc
-            continue
-        if isinstance(value, dict):
-            return value
-
-    if last_error is not None:
-        raise last_error
-    raise ValueError("No JSON object found in response.")
 
 
 def build_agent_prompt(
@@ -1507,12 +1416,14 @@ def process_video(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Optimized hybrid storyboard generator (Python + OpenCode CLI).")
-    parser.add_argument("--videos-dir", type=Path, default=Path("videos"))
+    parser = argparse.ArgumentParser(description="Turn technical videos and screenshots into visual storyboards and clean knowledge notes (Python + OpenCode CLI).")
+    parser.add_argument("--inputs-dir", "--videos-dir", dest="inputs_dir", type=Path, default=Path("videos"), help="Folder containing input videos and/or images.")
+    parser.add_argument("--input-type", default="auto", choices=["auto", "video", "image"], help="Input kind to process (auto-detect from extensions by default).")
     parser.add_argument("--excluded-dir", type=Path, default=Path("excluded"))
     parser.add_argument("--work-dir", type=Path, default=Path("work"))
     parser.add_argument("--output-dir", type=Path, default=Path("output"))
-    parser.add_argument("--prompt-file", type=Path, default=Path("prompts/agent_final.md"))
+    parser.add_argument("--prompt-file", type=Path, default=Path("prompts/agent_final.md"), help="Prompt file for video storyboard extraction.")
+    parser.add_argument("--image-prompt-file", type=Path, default=Path("prompts/screenshot_final.md"), help="Prompt file for screenshot/image note extraction.")
     parser.add_argument("--whisper-model", default="base")
     parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     parser.add_argument("--sample-fps", type=float, default=1.0)
@@ -1531,7 +1442,7 @@ def main() -> None:
     )
     parser.add_argument("--model", default=None)
     parser.add_argument("--attach", "--server", dest="attach", default=None, help="Optional running OpenCode server URL (passed as --server).")
-    parser.add_argument("--skip-prep", action="store_true", help="Reuse existing transcript.json and candidate_frames.json")
+    parser.add_argument("--skip-prep", action="store_true", help="Reuse existing transcript.json and candidate_frames.json (video only)")
     parser.add_argument("--force-rechunk", action="store_true", help="Ignore cached chunk JSON and regenerate every time window.")
     parser.add_argument("--events-jsonl", action="store_true", help="Emit structured progress events as JSON lines on stdout (human logs suppressed).")
     args = parser.parse_args()
@@ -1551,50 +1462,78 @@ def main() -> None:
     if args.chunk_seconds <= args.chunk_overlap_seconds:
         parser.error("--chunk-seconds must be greater than --chunk-overlap-seconds")
 
-    if not args.videos_dir.is_dir():
-        print(f"Missing videos directory: {args.videos_dir}", file=sys.stderr)
+    if not args.inputs_dir.is_dir():
+        print(f"Missing inputs directory: {args.inputs_dir}", file=sys.stderr)
         sys.exit(1)
 
-    if not args.prompt_file.is_file():
-        print(f"Missing prompt file: {args.prompt_file}", file=sys.stderr)
-        sys.exit(1)
+    videos = (
+        sorted(p for p in args.inputs_dir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTS)
+        if args.input_type in ("auto", "video") else []
+    )
+    images = list_images(args.inputs_dir) if args.input_type in ("auto", "image") else []
 
-    videos = sorted(p for p in args.videos_dir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTS)
-
-    if not videos:
-        print(f"No videos found in {args.videos_dir}")
+    if not videos and not images:
+        if args.input_type == "video":
+            print(f"No videos found in {args.inputs_dir}")
+        elif args.input_type == "image":
+            print(f"No images found in {args.inputs_dir}")
+        else:
+            print(f"No videos or images found in {args.inputs_dir}")
         return
 
-    if not args.skip_prep and shutil.which("ffmpeg") is None:
-        print("Could not find 'ffmpeg' on PATH. Install ffmpeg or use --skip-prep with cached inputs.", file=sys.stderr)
-        sys.exit(1)
+    if videos:
+        if not args.prompt_file.is_file():
+            print(f"Missing prompt file: {args.prompt_file}", file=sys.stderr)
+            sys.exit(1)
+        if not args.skip_prep and shutil.which("ffmpeg") is None:
+            print("Could not find 'ffmpeg' on PATH. Install ffmpeg or use --skip-prep with cached inputs.", file=sys.stderr)
+            sys.exit(1)
+        excluded_files = (
+            sorted(p.name for p in args.excluded_dir.iterdir() if p.is_file())
+            if args.excluded_dir.is_dir() else []
+        )
+        base_instructions = args.prompt_file.read_text(encoding="utf-8")
+        for vid in videos:
+            process_video(
+                video_path=vid,
+                excluded_files=excluded_files,
+                work_root=args.work_dir,
+                output_root=args.output_dir,
+                base_instructions=base_instructions,
+                whisper_model=args.whisper_model,
+                device=args.device,
+                sample_fps=args.sample_fps,
+                hash_threshold=args.hash_threshold,
+                max_width=args.max_width,
+                model=args.model,
+                attach=args.attach,
+                skip_prep=args.skip_prep,
+                chunk_mode=args.chunk_mode,
+                chunk_threshold_sec=args.chunk_threshold_seconds,
+                chunk_sec=args.chunk_seconds,
+                overlap_sec=args.chunk_overlap_seconds,
+                output_language=args.output_language,
+                force_rechunk=args.force_rechunk,
+                events_jsonl=args.events_jsonl,
+            )
 
-    excluded_files = (
-        sorted(p.name for p in args.excluded_dir.iterdir() if p.is_file())
-        if args.excluded_dir.is_dir() else []
-    )
-    base_instructions = args.prompt_file.read_text(encoding="utf-8")
-
-    for vid in videos:
-        process_video(
-            video_path=vid,
-            excluded_files=excluded_files,
+    if images:
+        if not args.image_prompt_file.is_file():
+            print(f"Missing image prompt file: {args.image_prompt_file}", file=sys.stderr)
+            sys.exit(1)
+        image_instructions = args.image_prompt_file.read_text(encoding="utf-8")
+        run_image_inputs(
+            images,
+            source_root=args.inputs_dir,
             work_root=args.work_dir,
             output_root=args.output_dir,
-            base_instructions=base_instructions,
-            whisper_model=args.whisper_model,
-            device=args.device,
-            sample_fps=args.sample_fps,
-            hash_threshold=args.hash_threshold,
-            max_width=args.max_width,
+            base_instructions=image_instructions,
+            output_language=args.output_language,
             model=args.model,
             attach=args.attach,
-            skip_prep=args.skip_prep,
-            chunk_mode=args.chunk_mode,
-            chunk_threshold_sec=args.chunk_threshold_seconds,
-            chunk_sec=args.chunk_seconds,
-            overlap_sec=args.chunk_overlap_seconds,
-            output_language=args.output_language,
+            max_width=args.max_width,
+            hash_threshold=args.hash_threshold,
+            max_retries=2,
             force_rechunk=args.force_rechunk,
             events_jsonl=args.events_jsonl,
         )
