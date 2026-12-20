@@ -9,6 +9,8 @@ work/
 output/
 videos/
 videos_*/
+screenshots/
+screenshots_*/
 raw_sources/
 excluded/
 inbox/

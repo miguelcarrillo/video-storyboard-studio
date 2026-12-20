@@ -23,6 +23,7 @@ from pipeline.bundle import run_bundle_job
 from pipeline.errors import PipelineCancelled, check_cancelled
 from pipeline.events import EventCallback, Reporter
 from pipeline.images import list_images, run_image_inputs
+from pipeline.naming import DEFAULT_SLUG_MAX_LENGTH, FILENAME_MODES
 from pipeline.opencode import extract_json_object, invoke_opencode
 from pipeline.prompts import LANGUAGE_RULES as LANGUAGE_PROMPTS
 from pipeline.schema import ALLOWED_CATEGORIES, SUPPORTED_LANGUAGES, normalize_category
@@ -1428,6 +1429,8 @@ def main() -> None:
     parser.add_argument("--bundle-prompt-file", type=Path, default=Path("prompts/bundle_final.md"), help="Prompt file for bundle pass-2 coherence/merge synthesis.")
     parser.add_argument("--batch-mode", default="per-file", choices=["per-file", "bundle"], help="per-file: process every image individually (recursive). bundle: each immediate subfolder is one image bundle; loose top-level images/videos stay individual.")
     parser.add_argument("--output-format", default="auto", choices=["auto", "md"], help="Output format: auto (video -> HTML, image/bundle -> Markdown) or md (image/bundle only in M2).")
+    parser.add_argument("--filename-mode", default="content", choices=list(FILENAME_MODES), help="Output filenames for image notes/bundles: content (title-based slug) or source (original stem). Video HTML always uses the video stem.")
+    parser.add_argument("--slug-max-length", type=int, default=DEFAULT_SLUG_MAX_LENGTH, help="Maximum length for content-based output filename slugs.")
     parser.add_argument("--whisper-model", default="base")
     parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     parser.add_argument("--sample-fps", type=float, default=1.0)
@@ -1457,6 +1460,8 @@ def main() -> None:
         parser.error("--max-width must be greater than 0")
     if args.hash_threshold < 0:
         parser.error("--hash-threshold must be >= 0")
+    if args.slug_max_length <= 0:
+        parser.error("--slug-max-length must be greater than 0")
     if args.chunk_threshold_seconds <= 0:
         parser.error("--chunk-threshold-seconds must be greater than 0")
     if args.chunk_seconds <= 0:
@@ -1574,6 +1579,8 @@ def main() -> None:
             hash_threshold=args.hash_threshold,
             max_retries=2,
             force_rechunk=args.force_rechunk,
+            filename_mode=args.filename_mode,
+            slug_max_length=args.slug_max_length,
             events_jsonl=args.events_jsonl,
         )
 
@@ -1613,6 +1620,8 @@ def main() -> None:
                     hash_threshold=args.hash_threshold,
                     max_retries=2,
                     force_rechunk=args.force_rechunk,
+                    filename_mode=args.filename_mode,
+                    slug_max_length=args.slug_max_length,
                     events_jsonl=args.events_jsonl,
                 )
 

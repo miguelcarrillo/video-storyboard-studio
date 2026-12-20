@@ -21,6 +21,7 @@ from PIL import Image, ImageOps
 from pipeline import PIPELINE_VERSION
 from pipeline.errors import PipelineCancelled, check_cancelled
 from pipeline.events import EventCallback, Reporter
+from pipeline.naming import DEFAULT_SLUG_MAX_LENGTH, OutputNamer
 from pipeline.opencode import extract_json_object, invoke_opencode
 from pipeline.prompts import build_image_agent_prompt
 from pipeline.render_md import render_image_markdown, render_note_trajectory_md
@@ -461,6 +462,8 @@ def process_image_file(
     max_width: int = 1280,
     max_retries: int = 2,
     force_rechunk: bool = False,
+    filename_mode: str = "content",
+    slug_max_length: int = DEFAULT_SLUG_MAX_LENGTH,
     reporter: Reporter | None = None,
     emit: EventCallback | None = None,
     events_jsonl: bool = False,
@@ -504,6 +507,10 @@ def process_image_file(
         )
         items = result["items"]
         note_title = str(result.get("note_title") or "").strip()
+        namer = OutputNamer(work_root, output_root, mode=filename_mode, max_length=slug_max_length)
+        source_key = f"image:{record['path']}"
+        output_filename = namer.allocate(source_key=source_key, title=note_title, fallback_stem=stem)
+        output_path = output_root / output_filename
         trajectory: dict[str, Any] = dict(result.get("trajectory") or {})
         trajectory.update({
             "kind": "image_note",
@@ -513,6 +520,9 @@ def process_image_file(
             "work_image": result.get("image_path"),
             "pipeline_version": PIPELINE_VERSION,
             "output_language": language,
+            "filename_mode": namer.mode,
+            "output_file": output_filename,
+            "output_slug": output_path.stem,
             "prompt_sha256": hashlib.sha256(base_instructions.encode("utf-8")).hexdigest(),
             "model": model,
             "item_rationales": [
@@ -532,8 +542,24 @@ def process_image_file(
             captured_at=str(record.get("captured_at") or ""),
             items=items,
         )
-        output_path = output_root / f"{stem}.md"
         output_path.write_text(markdown, encoding="utf-8")
+        cleanup = namer.commit(
+            source_key=source_key,
+            filename=output_filename,
+            title=note_title or stem,
+            kind="image_note",
+            markdown=markdown,
+        )
+        if cleanup["previous_filename"] and cleanup["previous_filename"].lower() != output_filename.lower():
+            reporter.event(
+                "output_renamed",
+                kind="image_note",
+                source=source,
+                previous_output=cleanup["previous_filename"],
+                output=output_filename,
+                removed_previous=cleanup["removed_previous"],
+                kept_modified_previous=cleanup["kept_modified_previous"],
+            )
 
         items_path = container_dir / "items.json"
         trajectory_path = container_dir / "trajectory.json"
@@ -550,6 +576,9 @@ def process_image_file(
             "source": source,
             "stem": stem,
             "md_path": str(output_path),
+            "output_name": output_filename,
+            "title_slug": output_path.stem,
+            "title": note_title or stem,
             "work_dir": str(container_dir),
             "items": len(items),
             "note_title": note_title or stem,
@@ -602,6 +631,8 @@ def run_image_inputs(
     hash_threshold: int = 5,
     max_retries: int = 2,
     force_rechunk: bool = False,
+    filename_mode: str = "content",
+    slug_max_length: int = DEFAULT_SLUG_MAX_LENGTH,
     emit: EventCallback | None = None,
     events_jsonl: bool = False,
     cancel_event: threading.Event | None = None,
@@ -642,6 +673,8 @@ def run_image_inputs(
                 max_width=max_width,
                 max_retries=max_retries,
                 force_rechunk=force_rechunk,
+                filename_mode=filename_mode,
+                slug_max_length=slug_max_length,
                 emit=emit,
                 events_jsonl=events_jsonl,
                 cancel_event=cancel_event,

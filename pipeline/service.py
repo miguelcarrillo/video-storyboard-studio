@@ -21,6 +21,7 @@ from pipeline.bundle import run_bundle_job as run_bundle_pipeline
 from pipeline.errors import PipelineCancelled
 from pipeline.events import EventCallback, build_event, now_iso
 from pipeline.images import IMAGE_EXTS, make_image_record, process_image_file
+from pipeline.naming import DEFAULT_SLUG_MAX_LENGTH
 from pipeline.schema import NORMALIZED_SCHEMA_VERSION, NormalizedItem, normalized_item_from_moment, normalize_item
 
 JOBS_DIR_NAME = "_jobs"
@@ -99,6 +100,8 @@ class ImageJobRequest:
     max_width: int = 1280
     max_retries: int = 2
     force_rechunk: bool = False
+    filename_mode: str = "content"
+    slug_max_length: int = DEFAULT_SLUG_MAX_LENGTH
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -108,6 +111,8 @@ class ImageJobRequest:
             "output_root": str(self.output_root),
             "output_language": self.output_language,
             "force_rechunk": self.force_rechunk,
+            "filename_mode": self.filename_mode,
+            "slug_max_length": self.slug_max_length,
             "model": self.model,
         }
 
@@ -127,6 +132,8 @@ class BundleJobRequest:
     hash_threshold: int = 5
     max_retries: int = 2
     force_rechunk: bool = False
+    filename_mode: str = "content"
+    slug_max_length: int = DEFAULT_SLUG_MAX_LENGTH
 
     def resolved_name(self) -> str:
         return self.bundle_name or self.bundle_dir.name
@@ -140,6 +147,8 @@ class BundleJobRequest:
             "output_language": self.output_language,
             "hash_threshold": self.hash_threshold,
             "force_rechunk": self.force_rechunk,
+            "filename_mode": self.filename_mode,
+            "slug_max_length": self.slug_max_length,
             "model": self.model,
         }
 
@@ -405,6 +414,8 @@ def run_image_job(
             max_width=request.max_width,
             max_retries=request.max_retries,
             force_rechunk=request.force_rechunk,
+            filename_mode=request.filename_mode,
+            slug_max_length=request.slug_max_length,
             emit=append_event,
             events_jsonl=events_jsonl,
             cancel_event=cancel_event,
@@ -451,6 +462,8 @@ def run_bundle_job(
             hash_threshold=request.hash_threshold,
             max_retries=request.max_retries,
             force_rechunk=request.force_rechunk,
+            filename_mode=request.filename_mode,
+            slug_max_length=request.slug_max_length,
             emit=append_event,
             events_jsonl=events_jsonl,
             cancel_event=cancel_event,

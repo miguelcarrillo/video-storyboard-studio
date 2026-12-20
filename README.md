@@ -49,6 +49,7 @@ The same pipeline also works on **screenshots** (one clean Markdown note per ima
 - **Auditable artifacts** — `storyboard.json` (including per-chunk `chunk_summaries`), `trajectory.json` (with pipeline version, language, model, and prompt hash), `trajectory.md`, raw attempt logs, and cached chunk files in `work/<stem>/`.
 - **Screenshot/image notes** — pHash-deduped screenshots are analyzed with vision via OpenCode (`prompts/screenshot_final.md`) into normalized `image_note` items: a simple image usually yields one item, while a dense/composite image can yield multiple atomic items. Each image gets a clean Markdown note with YAML frontmatter (`source`, `captured_at` from EXIF/mtime, `category`, `tags`) and zero visual narration.
 - **Two-pass image bundle guides** — in `--batch-mode bundle`, each immediate subfolder of `--inputs-dir` becomes one topic bundle: pass 1 extracts cached per-image items, pass 2 merges overlapping points, enforces logical ordering (Concept → Process/Workflow → Comparison → Pitfalls → References/Diagrams), validates `source_refs` against real filenames, and renders one coherent Markdown guide. Loose images in the top-level folder remain individual notes.
+- **Content-based output filenames** — image notes and bundle guides default to an ASCII slug of the generated title (e.g. `IMG_8126_cropped.md` → `rol-del-design-engineer-puente-entre-diseno-y-desarrollo.md`), with `--filename-mode source` for original stems and `--slug-max-length` to cap length. Video HTML output remains source-stem based. Collisions get deterministic `-2`, `-3` suffixes via `work/_outputs.json`; renamed unmodified outputs are cleaned up while user-edited files are kept and logged.
 - **Local preprocessing** — only the synthesis step calls OpenCode; audio extraction, frame filtering, transcription, image hashing, and resizing stay on your machine.
 
 ---
@@ -83,13 +84,13 @@ flowchart LR
     A[Screenshot / image] --> B[EXIF captured_at + pHash dedupe]
     B --> C[OpenCode + prompts/screenshot_final.md]
     C --> D[Validate normalized image_note items<br/>cache under work/.../items/]
-    D --> E[output/&lt;image&gt;.md<br/>YAML frontmatter + clean note]
+    D --> E[output/&lt;title-slug&gt;.md<br/>YAML frontmatter + clean note]
     D --> F{--batch-mode bundle?}
     F -->|subfolder| G[Pass 2: OpenCode + prompts/bundle_final.md]
-    G --> H[Validate source_refs + ordering<br/>output/&lt;subfolder&gt;.md]
+    G --> H[Validate source_refs + ordering<br/>output/&lt;bundle-title-slug&gt;.md]
 ```
 
-- **Per-file images** (`--input-type image`, default `--batch-mode per-file`) are processed recursively and individually; nested images get flattened output names like `folder__image.md`.
+- **Per-file images** (`--input-type image`, default `--batch-mode per-file`) are processed recursively and individually. Output filenames default to the generated title slug; `--filename-mode source` or an empty/generic title falls back to flattened source names like `folder__image.md`.
 - **Bundle folders** (`--batch-mode bundle`): each immediate subfolder of `--inputs-dir` is one bundle; loose top-level images stay individual notes and loose videos use the normal storyboard flow. M2 bundles are images-only — video files inside bundle folders are ignored with a logged warning.
 - **Deterministic markdown only in M2** — images and bundles emit `.md`; the optional HTML bundle renderer is a post-M2 enhancement.
 
@@ -227,14 +228,17 @@ work\<image-or-bundle>\
 ├── items.json                 # standalone image aggregate (or items_pass1.json for bundles)
 ├── bundle.json                # merged bundle document (bundle mode)
 ├── bundle_result.json / bundle_meta.json   # pass-2 cache (bundle mode)
-├── trajectory.json / trajectory.md
+├── trajectory.json / trajectory.md         # includes output_file / output_slug / filename_mode
+work\_outputs.json             # output filename ownership + content hash index (images/bundles)
 output\
-├── <image-stem>.md            # individual image note with YAML frontmatter
-└── <subfolder-name>.md        # merged topic bundle guide
+└── <title-slug>.md            # image note or bundle guide; <source-stem>.md with --filename-mode source
 ```
 
 - EXIF `DateTimeOriginal` is used for `captured_at` when available, otherwise file mtime.
 - Accidental duplicate screenshots are dropped with pHash dedupe; duplicate decisions are logged in trajectory/events.
+- Output filenames default to `--filename-mode content`: diacritics stripped, lowercase ASCII words joined by hyphens, capped by `--slug-max-length` (80). Example: title `Rol del Design Engineer: puente entre diseño y desarrollo` → `rol-del-design-engineer-puente-entre-diseno-y-desarrollo.md`.
+- `--filename-mode source` restores legacy stem filenames (e.g., `IMG_8126_cropped.md`) for image notes/bundles. Video HTML still always uses the video stem.
+- `work/_outputs.json` tracks source→filename ownership; duplicate titles become `-2`, `-3`, and unindexed existing files are never overwritten in content mode. If a title changes on rerun, an unmodified previous generated file is removed; a user-modified previous file is kept and logged with an `output_renamed` event. Work/cache directories stay source-based.
 - Changing the prompt, language, model, image, or `--max-width` invalidates the corresponding image cache automatically; `--force-rechunk` bypasses image and bundle caches.
 - M2 bundles are images-only; video files inside bundle subfolders are skipped with a warning in events/logs.
 
@@ -291,6 +295,8 @@ python build_storyboard.py --output-language es
 | `--input-type` | `auto` | Input kind to process: `auto` (detect from extensions), `video`, or `image` |
 | `--batch-mode` | `per-file` | `per-file`: every image individually (recursive). `bundle`: each immediate subfolder is one bundle; loose top-level images/videos stay individual |
 | `--output-format` | `auto` | `auto` (video → HTML, image/bundle → Markdown) or `md` (image/bundle only in M2) |
+| `--filename-mode` | `content` | Image/bundle output names: `content` (generated-title slug) or `source` (original stem). Video HTML always uses its source stem |
+| `--slug-max-length` | `80` | Maximum length for content-based output filename slugs |
 | `--excluded-dir` | `excluded` | Folder whose filenames are listed as ignored in trajectory logs |
 | `--work-dir` | `work` | Working directory for audio, frames, transcripts, image caches, JSONs |
 | `--output-dir` | `output` | Output directory for rendered `.html` storyboards and `.md` notes/bundles |
@@ -350,7 +356,7 @@ result = run_bundle_job(bundle_req)
 
 ## Tests and CI
 
-The repository includes an offline `unittest` suite covering time-window slicing, chunk cache invalidation, parsing/validation, merging, prompt construction, HTML/Markdown rendering, image metadata/EXIF/pHash dedupe, image extraction caching, two-pass bundle merge/source validation, service jobs/cancellation, and pipeline orchestration. It needs no ffmpeg, Whisper model, or OpenCode server:
+The repository includes an offline `unittest` suite covering time-window slicing, chunk cache invalidation, parsing/validation, merging, prompt construction, HTML/Markdown rendering, image metadata/EXIF/pHash dedupe, image extraction caching, two-pass bundle merge/source validation, content-based filename slugging/collision/rename cleanup, service jobs/cancellation, and pipeline orchestration. It needs no ffmpeg, Whisper model, or OpenCode server:
 
 ```powershell
 python -m unittest discover -v
@@ -403,6 +409,7 @@ video-storyboard-studio/
 │   ├── schema.py + SCHEMA.md  # Normalized item + bundle contracts
 │   ├── images.py              # Image discovery, EXIF, resize, pHash dedupe, pass-1 extraction
 │   ├── bundle.py              # Two-pass image bundle synthesis + validation/cache
+│   ├── naming.py              # Title slugging, filename collision index, safe rename cleanup
 │   ├── render_md.py           # YAML frontmatter + Markdown renderers
 │   ├── prompts.py / opencode.py / errors.py
 ├── system-design/             # Design tokens, font, component kit, brand assets

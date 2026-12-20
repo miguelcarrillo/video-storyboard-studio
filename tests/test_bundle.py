@@ -73,7 +73,6 @@ def pass1_response(source: str):
             "tags": ["setup"],
             "selection_rationale": "Actionable steps.",
         }]
-        title = "Setup note"
     else:
         items = [{
             "category": "Concept",
@@ -83,7 +82,7 @@ def pass1_response(source: str):
             "tags": ["concept"],
             "selection_rationale": "Key concept.",
         }]
-        title = "Concept note"
+    title = f"{Path(source).stem} note"
     return json.dumps({
         "note_title": title,
         "items": items,
@@ -113,7 +112,9 @@ class FakeOpenCode:
             nxt = self.pass2_script.pop(0)
             return nxt if isinstance(nxt, str) else json.dumps(nxt)
         refs = payload["sources"][:2]
-        return bundle_response(source_refs=refs)
+        bundle_name = payload.get("bundle_name", "topic")
+        title = "Topic Guide" if bundle_name == "topic" else f"{bundle_name.replace('_', ' ').title()} Guide"
+        return bundle_response(title=title, source_refs=refs)
 
 
 class BundleValidationTests(unittest.TestCase):
@@ -346,8 +347,10 @@ class RunBundleTests(unittest.TestCase):
         self.assertEqual(result["sources"], 2)
         self.assertEqual(result["items_pass1"], 2)
         self.assertEqual(result["items"], 1)
-        md_path = self.output / "topic.md"
+        md_path = self.output / "topic-guide.md"
         self.assertEqual(result["md_path"], str(md_path))
+        self.assertEqual(result["output_name"], "topic-guide.md")
+        self.assertEqual(result["title_slug"], "topic-guide")
         md = md_path.read_text(encoding="utf-8")
         self.assertIn('title: "Topic Guide"', md)
         self.assertIn('sources: ["01.png", "02.png"]', md)
@@ -379,6 +382,9 @@ class RunBundleTests(unittest.TestCase):
         self.assertIn("bundle_prompt_sha256", traj)
         self.assertEqual(traj["item_rationales"][0]["source"], "01.png")
         self.assertEqual(traj["merged_item_rationales"][0]["title"], "Core concept")
+        self.assertEqual(traj["output_file"], "topic-guide.md")
+        self.assertEqual(traj["output_slug"], "topic-guide")
+        self.assertEqual(traj["filename_mode"], "content")
 
         names = [event["event"] for event in events]
         for expected in (
@@ -476,7 +482,7 @@ class RunBundleTests(unittest.TestCase):
         fake = FakeOpenCode()
         self._run(fake, output_language="es")
         self.assertTrue(all("OUTPUT LANGUAGE (Spanish / Español)" in call for call in fake.calls))
-        md = (self.output / "topic.md").read_text(encoding="utf-8")
+        md = (self.output / "topic-guide.md").read_text(encoding="utf-8")
         self.assertIn("## Concepto", md)  # localized category heading
         self.assertIn("*Fuentes: 01.png, 02.png*", md)
 
@@ -494,7 +500,7 @@ class RunBundleTests(unittest.TestCase):
         self.assertEqual(fake_empty.pass2_calls, 0)
         self.assertEqual(result["items"], 0)
         self.assertEqual(result["items_pass1"], 0)
-        self.assertTrue((self.output / "empty_bundle.md").exists())
+        self.assertTrue((self.output / "empty-bundle.md").exists())
 
     def test_run_bundle_job_requires_images(self):
         empty = self.tmp / "noimages"
@@ -550,14 +556,16 @@ class BundleCliTests(unittest.TestCase):
         self.assertIn("Skipping videos_only", output)
 
         # Loose images are individual notes; duplicate loose image skipped.
-        self.assertTrue((self.output / "loose.md").exists())
-        self.assertFalse((self.output / "loose_dup.md").exists())
+        self.assertTrue((self.output / "loose-note.md").exists())
+        self.assertFalse((self.output / "loose.md").exists())
+        self.assertFalse((self.output / "loose-note-2.md").exists())
         # Each image subfolder becomes one bundle markdown; videos ignored.
-        self.assertTrue((self.output / "topic.md").exists())
-        self.assertTrue((self.output / "mixed.md").exists())
+        self.assertTrue((self.output / "topic-guide.md").exists())
+        self.assertTrue((self.output / "mixed-guide.md").exists())
+        self.assertFalse((self.output / "topic.md").exists())
         self.assertFalse((self.output / "videos_only.md").exists())
-        self.assertFalse((self.output / "01.md").exists())
-        topic_md = (self.output / "topic.md").read_text(encoding="utf-8")
+        self.assertFalse((self.output / "01-note.md").exists())
+        topic_md = (self.output / "topic-guide.md").read_text(encoding="utf-8")
         self.assertIn('sources: ["01.png", "02.png", "nested/03.png"]', topic_md)
         self.assertIn('kind: "bundle"', topic_md)
 
@@ -571,12 +579,12 @@ class BundleCliTests(unittest.TestCase):
                 mock.patch.object(images, "invoke_opencode", fake), \
                 mock.patch.object(bundle, "invoke_opencode", fake):
             bs.main()
-        self.assertTrue((self.output / "loose.md").exists())
-        self.assertTrue((self.output / "topic__01.md").exists())
-        self.assertTrue((self.output / "topic__02.md").exists())
-        self.assertTrue((self.output / "topic__nested__03.md").exists())
-        self.assertTrue((self.output / "mixed__only.md").exists())
-        self.assertFalse((self.output / "topic.md").exists())
+        self.assertTrue((self.output / "loose-note.md").exists())
+        self.assertTrue((self.output / "01-note.md").exists())
+        self.assertTrue((self.output / "02-note.md").exists())
+        self.assertTrue((self.output / "03-note.md").exists())
+        self.assertTrue((self.output / "only-note.md").exists())
+        self.assertFalse((self.output / "topic-guide.md").exists())
         self.assertEqual(fake.pass2_calls, 0)
 
     def test_output_format_md_rejects_video_inputs(self):

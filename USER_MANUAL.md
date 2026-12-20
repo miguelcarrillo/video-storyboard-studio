@@ -28,8 +28,10 @@ The **Storyboard Generator** converts technical videos into clean, non-redundant
 
 ### Generated Markdown Output (Screenshots & Bundles)
 
-* **Per-image note (`output/<image-stem>.md`)**: YAML frontmatter with `source`, `captured_at`, `category` (primary item category), optional `categories` when an image yields multiple categories, `tags`, `kind: "image_note"`, `schema_version`, `generated_by`. Body: note title, concise summary, optional bullet sub-points (one section per item when multiple items were extracted).
-* **Bundle guide (`output/<subfolder-name>.md`)**: frontmatter `title`, `sources`, `categories`, `tags`, `kind: "bundle"`, `schema_version`, `generated_by`. Body: title, overview, category sections in logical order (`Concept` → `Definition` → `Process/Workflow` → `Instructions` → `Comparison` → `Pitfall` → `Reference/Bibliography` → `Diagram`), merged items with `*Sources: ...*` lines.
+* **Per-image note (`output/<title-slug>.md`)**: YAML frontmatter with `source`, `captured_at`, `category` (primary item category), optional `categories` when an image yields multiple categories, `tags`, `kind: "image_note"`, `schema_version`, `generated_by`. Body: note title, concise summary, optional bullet sub-points (one section per item when multiple items were extracted).
+* **Bundle guide (`output/<bundle-title-slug>.md`)**: frontmatter `title`, `sources`, `categories`, `tags`, `kind: "bundle"`, `schema_version`, `generated_by`. Body: title, overview, category sections in logical order (`Concept` → `Definition` → `Process/Workflow` → `Instructions` → `Comparison` → `Pitfall` → `Reference/Bibliography` → `Diagram`), merged items with `*Sources: ...*` lines.
+* **Content-based filenames (default `--filename-mode content`)**: image notes and bundle guides are named from the generated title using a lowercase ASCII hyphenated slug (accents stripped), capped by `--slug-max-length` (80). Example: title `Rol del Design Engineer: puente entre diseño y desarrollo` → `output\rol-del-design-engineer-puente-entre-diseno-y-desarrollo.md`. Source identity remains in frontmatter `source`. `--filename-mode source` restores legacy stem filenames (`IMG_8126_cropped.md`). Video HTML always remains `<video-stem>.html`.
+* `work\_outputs.json` tracks output filename ownership per source (image/bundle), adds deterministic `-2`, `-3` suffixes on title collisions, and protects unindexed existing files in content mode. When a title changes on rerun, a previously generated unmodified file is removed; a user-modified file is left untouched and an `output_renamed` event is logged.
 * `--output-language es` localizes prompts, note content, and bundle category headings (frontmatter keys/category enum values remain canonical English).
 * M2 bundles are images-only and Markdown-only; HTML bundle output is deferred. Loose top-level images/videos are always processed individually; video files inside bundle subfolders are ignored with a warning.
 
@@ -55,10 +57,11 @@ video-storyboard-studio/
 │   ├── <bundle_name>/           # Bundle: items/<slug>/, items_pass1.json, bundle.json, bundle_result.json, bundle_meta.json, trajectory.json/.md
 │   ├── _logs/                   # Dedupe/run logs (e.g., loose image dedupe)
 │   └── _jobs/                   # Service-layer job state (json) + event history (events.jsonl)
+├── work/_outputs.json           # Output filename ownership/hash index for images/bundles
 ├── output/
-│   ├── <video_stem>.html        # Final clean two-column interactive storyboard
-│   ├── <image_stem>.md          # Clean per-image note with YAML frontmatter
-│   └── <subfolder-name>.md      # Clean merged bundle guide
+│   ├── <video_stem>.html        # Final clean two-column interactive storyboard (source-stem named)
+│   ├── <title-slug>.md          # Clean per-image note (or <image_stem>.md with --filename-mode source)
+│   └── <bundle-title-slug>.md   # Clean merged bundle guide (or <subfolder-name>.md with source mode)
 ├── build_storyboard.py          # Main end-to-end hybrid pipeline script
 ├── serve_opencode.ps1           # Helper to run persistent local OpenCode server
 ├── grade_helper.py              # Evaluation grading CLI helper
@@ -209,7 +212,7 @@ python -m unittest discover -v
 
 ### Scenario G: Screenshot / Image Notes (Per-File Mode)
 
-Input folder with images (top-level loose images and images inside subfolders processed individually in `per-file` mode; nested images use flattened output names like `folder__image.md`):
+Input folder with images (top-level loose images and images inside subfolders processed individually in `per-file` mode). Output names default to generated-title slugs; nested placeholder/fallback names use flattened source names like `folder__image.md` only when `--filename-mode source` or the title is empty:
 
 ```powershell
 python build_storyboard.py `
@@ -223,8 +226,9 @@ python build_storyboard.py `
 
 Behavior:
 - pHash dedupe drops accidental duplicate screenshots before extraction (dedupe log at `work\_logs\image_dedupe.json` when duplicates exist).
-- Each image gets a working copy `work\<image_stem>\items\<slug>\image.jpg` (orientation-corrected, downscaled to `--max-width`), normalized items (`result.json`), cache metadata (`meta.json`), raw attempts, `work\<image_stem>\items.json`, `work\<image_stem>\trajectory.json|md`, and `output\<image_stem>.md`.
+- Each image gets a working copy `work\<image_stem>\items\<slug>\image.jpg` (orientation-corrected, downscaled to `--max-width`), normalized items (`result.json`), cache metadata (`meta.json`), raw attempts, `work\<image_stem>\items.json`, `work\<image_stem>\trajectory.json|md`, and an output Markdown note named from `note_title` by default (e.g., `output\rol-del-design-engineer-puente-entre-diseno-y-desarrollo.md`).
 - EXIF `DateTimeOriginal`/file mtime becomes frontmatter `captured_at`; `source` is the relative filename in `--inputs-dir`.
+- Add `--filename-mode source` to use `output\<image_stem>.md` instead, or `--slug-max-length N` to cap content slugs. `work\_outputs.json` records source→filename ownership; `trajectory.json` records `output_file`, `output_slug`, and `filename_mode`.
 - Image output is Markdown only in M2. `--skip-prep` applies to video prep only; image pass-1 caches are always reused when fingerprints match.
 
 ### Scenario H: Topic Folder Bundles (`--batch-mode bundle`)
@@ -233,12 +237,12 @@ Folder layout:
 
 ```text
 screenshots/
-├── loose-shot.png          # loose top-level image -> own note: output\loose-shot.md
-├── topic-a/                # immediate subfolder -> bundle: output\topic-a.md
+├── loose-shot.png          # loose top-level image -> own note: output\<note-title-slug>.md
+├── topic-a/                # immediate subfolder -> bundle: output\<bundle-title-slug>.md
 │   ├── 01.png
 │   ├── 02.png
 │   └── nested/03.png       # collected recursively into topic-a
-└── topic-b/                # bundle: output\topic-b.md
+└── topic-b/                # bundle: output\<bundle-title-slug>.md
     └── ...
 ```
 
@@ -257,8 +261,9 @@ python build_storyboard.py `
 Two-pass behavior:
 1. **Pass 1** extracts cached normalized items per image inside each bundle subfolder (same `work\<bundle>\items\<slug>\` cache as standalone mode). Duplicate images via pHash are skipped and recorded in `trajectory.json` and events; loose top-level images are not merged into bundles and remain individual notes.
 2. **Pass 2** sends pass-1 items to `prompts\bundle_final.md` to merge overlaps, drop redundancy, order items logically, and validate every `source_refs` entry against real source filenames (unknown refs trigger a repair retry). Results are cached in `work\<bundle>\bundle_result.json` + `bundle_meta.json` (fingerprint includes bundle prompt hash, language, model, pass-1 items, sources, bundle name).
-3. Output: `output\<bundle-name>.md`; canonical merged JSON in `work\<bundle>\bundle.json`, pass-1 aggregate in `items_pass1.json`, and audit logs in `trajectory.json|md`.
+3. Output: `output\<bundle-title-slug>.md` by default (generated from the merged guide `title`; `--filename-mode source` uses `<bundle-name>.md`); canonical merged JSON in `work\<bundle>\bundle.json`, pass-1 aggregate in `items_pass1.json`, and audit logs in `trajectory.json|md`.
 4. **M2 scope:** image bundles only. Video files inside bundle subfolders are ignored with a logged warning; loose top-level videos still use the existing storyboard pipeline. HTML bundle output is deferred.
+5. Content filename collisions get `-2`, `-3` suffixes through `work\_outputs.json`; rerunning after a title change removes the previous generated file if unmodified and keeps/logs it if you edited it.
 
 ---
 
@@ -270,6 +275,8 @@ Two-pass behavior:
 | `--input-type` | `auto` | Input kind: `auto` (detect from extensions), `video`, or `image` |
 | `--batch-mode` | `per-file` | `per-file`: every image processed individually (recursive). `bundle`: each immediate subfolder is one image bundle; loose top-level files stay individual |
 | `--output-format` | `auto` | `auto` (video → HTML, image/bundle → Markdown) or `md` (image/bundle only in M2) |
+| `--filename-mode` | `content` | Image/bundle output filenames: `content` (generated-title slug) or `source` (original stem). Video HTML always stays source-stem named |
+| `--slug-max-length` | `80` | Maximum length for content-based output filename slugs |
 | `--excluded-dir` | `excluded` | Directory of ignored files recorded in video trajectory logs |
 | `--work-dir` | `work` | Working directory for audio, frames, transcripts, chunks, image/bundle caches, JSONs |
 | `--output-dir` | `output` | Output directory for rendered `.html` storyboards and `.md` notes/bundles |
@@ -312,6 +319,7 @@ For UI integrations (future Textual TUI / local web UI), the same pipeline is av
 * **Too many or too few candidate frames:** Inspect `work\<stem>\candidate_frames.json`. Increase `--hash-threshold` (e.g., `7`–`9`) or lower `--sample-fps` (e.g., `0.5`) if near-duplicate frames flood the folder; lower `--hash-threshold` (`3`–`4`) if fast slide transitions are missed.
 * **Chunk cache confusion:** Check `work\<stem>\chunks\*.meta.json` for the fingerprint, language, model, and window each chunk was generated with. Use `--force-rechunk` to rebuild from scratch.
 * **Image extraction / bundle cache confusion:** Per-image caches live in `work\<stem-or-bundle>\items\<slug>\meta.json`; bundle pass-2 cache lives in `work\<bundle>\bundle_meta.json`. Fingerprints cover prompt, language, model, image bytes, `--max-width` (images), and bundle pass-1 items/sources (pass 2). Use `--force-rechunk` to ignore matching caches.
+* **Output filename looks wrong / old filename remains:** Default `--filename-mode content` names `.md` outputs from generated titles; pass `--filename-mode source` for legacy stems (`IMG_8126_cropped.md`). Title collisions add `-2`, `-3` via `work\_outputs.json`. If a title changes, an unmodified old generated file is removed; if you edited it, it is left in place with an `output_renamed` event (`kept_modified_previous: true`). Video HTML output is unchanged (source stem).
 * **`Missing image prompt file` or `Missing bundle prompt file`:** Image/bundle extraction uses `--image-prompt-file` (`prompts\screenshot_final.md`) and `--bundle-prompt-file` (`prompts\bundle_final.md`) — separate from the video `--prompt-file` (`prompts\agent_final.md`).
 * **Bundle warnings about video files:** M2 bundles are images-only. Video files inside bundle subfolders are skipped with an `bundle_unsupported_input` event/warning; loose top-level videos still process normally as HTML storyboards.
 * **Image with multiple takeaways:** A dense screenshot may produce multiple `items`; the per-image Markdown renders one `##` section per item and adds `categories:` frontmatter when categories differ. Empty `items` lists are allowed and produce a minimal note.

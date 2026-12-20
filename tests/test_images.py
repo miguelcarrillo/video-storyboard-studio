@@ -414,8 +414,10 @@ class ProcessImageTests(unittest.TestCase):
         self.assertEqual(result["kind"], "image_note")
         self.assertEqual(result["stem"], "two")
         self.assertEqual(result["items"], 1)
-        md_path = self.output / "two.md"
+        md_path = self.output / "caching-overview.md"
         self.assertEqual(result["md_path"], str(md_path))
+        self.assertEqual(result["output_name"], "caching-overview.md")
+        self.assertEqual(result["title_slug"], "caching-overview")
         md = md_path.read_text(encoding="utf-8")
         self.assertIn('source: "two.png"', md)
         self.assertIn("# Caching overview", md)
@@ -428,6 +430,9 @@ class ProcessImageTests(unittest.TestCase):
         self.assertEqual(traj["kind"], "image_note")
         self.assertEqual(traj["pipeline_version"], bs.PIPELINE_VERSION)
         self.assertEqual(traj["output_language"], "en")
+        self.assertEqual(traj["filename_mode"], "content")
+        self.assertEqual(traj["output_file"], "caching-overview.md")
+        self.assertEqual(traj["output_slug"], "caching-overview")
         self.assertIn("prompt_sha256", traj)
         self.assertEqual(traj["item_rationales"][0]["title"], "Cache hits")
         names = [event["event"] for event in events]
@@ -480,9 +485,18 @@ class ProcessImageTests(unittest.TestCase):
             )
         self.assertEqual(len(calls), 2)
         self.assertEqual(sorted(r["source"] for r in results), ["one.png", "two.png"])
-        self.assertTrue((self.output / "one.md").exists())
-        self.assertTrue((self.output / "two.md").exists())
+        self.assertTrue((self.output / "setup-guide.md").exists())
+        self.assertTrue((self.output / "setup-guide-2.md").exists())
+        self.assertFalse((self.output / "one.md").exists())
         self.assertFalse((self.output / "one_dup.md").exists())
+        self.assertFalse((self.output / "setup-guide-3.md").exists())
+        self.assertEqual(
+            {r["source"]: r["output_name"] for r in results},
+            {"one.png": "setup-guide.md", "two.png": "setup-guide-2.md"},
+        )
+        index = json.loads((self.work / "_outputs.json").read_text(encoding="utf-8"))
+        self.assertEqual(index["version"], 1)
+        self.assertEqual(len(index["entries"]), 2)
         dup_events = [e for e in events if e["event"] == "image_duplicate_skipped"]
         self.assertEqual(len(dup_events), 1)
         self.assertEqual(dup_events[0]["source"], "one_dup.png")
@@ -508,10 +522,34 @@ class ProcessImageTests(unittest.TestCase):
         with mock.patch.object(sys, "argv", argv):
             with mock.patch.object(images, "invoke_opencode", lambda *a, **k: response):
                 bs.main()
-        self.assertTrue((out_dir / "one.md").exists())
-        self.assertTrue((out_dir / "two.md").exists())
+        self.assertTrue((out_dir / "setup-guide.md").exists())
+        self.assertTrue((out_dir / "setup-guide-2.md").exists())
+        self.assertFalse((out_dir / "one.md").exists())
         self.assertFalse((out_dir / "one_dup.md").exists())
         self.assertTrue((work_dir / "one" / "trajectory.json").exists())
+        traj = json.loads((work_dir / "one" / "trajectory.json").read_text(encoding="utf-8"))
+        self.assertEqual(traj["output_file"], "setup-guide.md")
+
+    def test_cli_source_filename_mode_and_slug_length(self):
+        out_dir = self.tmp / "source_output"
+        work_dir = self.tmp / "source_work"
+        argv = [
+            "build_storyboard.py",
+            "--inputs-dir", str(self.inputs),
+            "--input-type", "image",
+            "--filename-mode", "source",
+            "--work-dir", str(work_dir),
+            "--output-dir", str(out_dir),
+        ]
+        with mock.patch.object(sys, "argv", argv):
+            with mock.patch.object(images, "invoke_opencode", lambda *a, **k: image_response()):
+                bs.main()
+        self.assertTrue((out_dir / "one.md").exists())
+        self.assertTrue((out_dir / "two.md").exists())
+        self.assertFalse((out_dir / "setup-guide.md").exists())
+        traj = json.loads((work_dir / "one" / "trajectory.json").read_text(encoding="utf-8"))
+        self.assertEqual(traj["filename_mode"], "source")
+        self.assertEqual(traj["output_file"], "one.md")
 
     def test_cli_missing_image_prompt(self):
         argv = [

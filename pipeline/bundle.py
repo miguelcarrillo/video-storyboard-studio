@@ -19,6 +19,7 @@ from pipeline.images import (
     list_images,
     make_image_record,
 )
+from pipeline.naming import DEFAULT_SLUG_MAX_LENGTH, OutputNamer
 from pipeline.opencode import extract_json_object, invoke_opencode
 from pipeline.prompts import build_bundle_agent_prompt
 from pipeline.render_md import render_bundle_markdown, render_note_trajectory_md
@@ -181,6 +182,8 @@ def run_bundle_job(
     hash_threshold: int = 5,
     max_retries: int = 2,
     force_rechunk: bool = False,
+    filename_mode: str = "content",
+    slug_max_length: int = DEFAULT_SLUG_MAX_LENGTH,
     reporter: Reporter | None = None,
     emit: EventCallback | None = None,
     events_jsonl: bool = False,
@@ -504,6 +507,18 @@ def run_bundle_job(
             "sources": kept_sources,
             "bundle_name": name,
         }
+        namer = OutputNamer(work_root, output_root, mode=filename_mode, max_length=slug_max_length)
+        source_key = f"bundle:{bundle_dir.resolve()}"
+        output_filename = namer.allocate(
+            source_key=source_key,
+            title=final_bundle["title"],
+            fallback_stem=name,
+        )
+        output_path = output_root / output_filename
+        trajectory["filename_mode"] = namer.mode
+        trajectory["output_file"] = output_filename
+        trajectory["output_slug"] = output_path.stem
+
         bundle_json_path = container_dir / "bundle.json"
         trajectory_path = container_dir / "trajectory.json"
         trajectory_md_path = container_dir / "trajectory.md"
@@ -515,14 +530,32 @@ def run_bundle_job(
         )
 
         markdown = render_bundle_markdown(final_bundle, sources=kept_sources, language=language)
-        output_path = output_root / f"{name}.md"
         output_path.write_text(markdown, encoding="utf-8")
+        cleanup = namer.commit(
+            source_key=source_key,
+            filename=output_filename,
+            title=final_bundle["title"],
+            kind="image_bundle",
+            markdown=markdown,
+        )
+        if cleanup["previous_filename"] and cleanup["previous_filename"].lower() != output_filename.lower():
+            reporter.event(
+                "output_renamed",
+                kind="image_bundle",
+                bundle=name,
+                previous_output=cleanup["previous_filename"],
+                output=output_filename,
+                removed_previous=cleanup["removed_previous"],
+                kept_modified_previous=cleanup["kept_modified_previous"],
+            )
 
         result_payload = {
             "kind": "image_bundle",
             "bundle_name": name,
             "bundle_dir": str(bundle_dir),
             "md_path": str(output_path),
+            "output_name": output_filename,
+            "title_slug": output_path.stem,
             "work_dir": str(container_dir),
             "bundle_json_path": str(bundle_json_path),
             "trajectory_path": str(trajectory_path),
