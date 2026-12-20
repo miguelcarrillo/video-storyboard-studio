@@ -326,6 +326,16 @@ Full details: [`NEXT_PHASES_PLAN.md`](NEXT_PHASES_PLAN.md).
 
 ---
 
+## Credits & Attribution
+
+- **System Design** design system — the `system-design/` folder and generated HTML styling derive from [designed-to-scale.vercel.app](https://designed-to-scale.vercel.app/#/latency-throughput/1). Credit and all rights for the original design/brand assets remain with its creators; the repository's MIT license covers the original pipeline code, not these third-party assets.
+- **GraphQL Explained in 100 Seconds** by [Fireship](https://www.youtube.com/@Fireship) — [youtube.com/watch?v=eIQh02xuVw4](https://www.youtube.com/watch?v=eIQh02xuVw4) — used as an early end-to-end test/validation video during development. The README screenshots are generated from a synthetic demo storyboard, not from this video's frames.
+- **JetBrains Mono** — embedded in generated storyboards under the [SIL Open Font License 1.1](https://www.jetbrains.com/lp/mono/).
+
+See [`ATTRIBUTION.md`](ATTRIBUTION.md) for the full notices and runtime dependency credits.
+
+---
+
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). Third-party assets and dependencies are credited in [`ATTRIBUTION.md`](ATTRIBUTION.md).
