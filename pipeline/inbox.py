@@ -899,6 +899,7 @@ def process_inbox(
         "wiki_notes": 0,
         "items": [],
         "domains": {},
+        "context": [],
         "errors": [],
     }
     touched_domains: set[str] = set()
@@ -1174,6 +1175,28 @@ def process_inbox(
                 mocs=sync["mocs"].get("mocs", []),
                 mocs_updated=sync["mocs"].get("updated", 0),
             )
+        if not request.dry_run:
+            from pipeline import context as context_core
+
+            context_summaries = context_core.sync_domains(
+                request.domains_path,
+                max_context_lines=context_core.DEFAULT_MAX_CONTEXT_LINES,
+            )
+            summary["context"] = context_summaries
+            for ctx in context_summaries:
+                reporter.event(
+                    "context_synced",
+                    domain=ctx["domain"],
+                    context_path=ctx["context_path"],
+                    context_action=ctx["context_action"],
+                    context_lines=ctx["context_lines"],
+                    memory_action=ctx["memory_action"],
+                    memory_baseline=ctx["memory"]["baseline"],
+                    memory_experiments=ctx["memory"]["experiments"],
+                    memory_ruled_out=ctx["memory"]["ruled_out"],
+                    active_skills=ctx["active_skills"],
+                    staged_skills=ctx["staged_skills"],
+                )
     except PipelineCancelled:
         save_state(request.state_path, state)
         reporter.event("inbox_cancelled", reason="cancelled")

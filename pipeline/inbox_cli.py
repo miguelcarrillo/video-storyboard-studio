@@ -127,11 +127,17 @@ def main(argv: list[str] | None = None) -> int:
 
     request = request_from_args(args)
     if args.init:
+        from pipeline import bridges as bridge_core
+
         result = init_hub(request, domains=args.domain or None)
+        written = bridge_core.write_bridge_templates(request.shared_path)
         print(f"Knowledge hub ready at {result['root']}")
         for key in ("inbox", "processed", "domains", "shared", "work", "logs", "context_index", "state_file"):
             if key in result["paths"]:
                 print(f"  {key}: {result['paths'][key]}")
+        for target, path in written.items():
+            if target != "readme":
+                print(f"  adapter[{target}]: {path}")
         return 0
 
     try:

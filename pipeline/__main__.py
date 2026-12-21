@@ -1,10 +1,16 @@
-"""Run pipeline front ends: ``python -m pipeline tui`` and ``python -m pipeline inbox``."""
+"""Run pipeline front ends: TUI, inbox processor, and M4 context tools."""
 
 from __future__ import annotations
 
 import sys
 
-USAGE = "Usage: python -m pipeline tui\n       python -m pipeline inbox [options]\n       python -m pipeline inbox --help"
+USAGE = (
+    "Usage: python -m pipeline tui\n"
+    "       python -m pipeline inbox [options]\n"
+    "       python -m pipeline context <init|sync|memory|skills|bridge|bridges> [options]\n"
+    "       python -m pipeline inbox --help\n"
+    "       python -m pipeline context --help"
+)
 
 
 def main() -> None:
@@ -25,6 +31,9 @@ def main() -> None:
     if args[0] == "inbox":
         from pipeline.inbox_cli import main as inbox_main
         raise SystemExit(inbox_main(args[1:]))
+    if args[0] == "context":
+        from pipeline.context_cli import main as context_main
+        raise SystemExit(context_main(args[1:]))
     print(f"Unknown command: {args[0]}\n{USAGE}", file=sys.stderr)
     raise SystemExit(2)
 

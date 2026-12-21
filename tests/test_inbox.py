@@ -268,8 +268,13 @@ Research, essays and outlines.
         event_names = [event["event"] for event in received]
         self.assertEqual(event_names[0], "inbox_scan_completed")
         self.assertEqual(event_names[-1], "inbox_run_completed")
-        for expected in ("inbox_item_started", "wiki_note_written", "inbox_item_completed", "wiki_synced"):
+        for expected in ("inbox_item_started", "wiki_note_written", "inbox_item_completed", "wiki_synced", "context_synced"):
             self.assertIn(expected, event_names)
+        # M4 context/memory were refreshed automatically after the inbox pass.
+        self.assertTrue(summary["context"])
+        self.assertTrue((root / "domains" / "backend-development" / "CONTEXT.md").is_file())
+        self.assertTrue((root / "domains" / "backend-development" / "MEMORY.md").is_file())
+        self.assertIn("Dependency Injection", (root / "domains" / "backend-development" / "CONTEXT.md").read_text(encoding="utf-8"))
 
         # Re-running with an empty inbox changes nothing.
         note_snapshot = {
@@ -474,6 +479,46 @@ Research, essays and outlines.
         self.assertTrue(input_path.exists())
         self.assertEqual(events[-1]["event"], "inbox_cancelled")
         self.assertEqual(inbox.load_state(root / "state.json")["items"], {})
+
+    def test_inbox_auto_updates_context_and_stages_recurring_skill(self):
+        root = self._root("m4-hub")
+        request = self._request(root)
+        inbox.init_hub(request)
+        (root / "inbox" / "backend-development").mkdir(parents=True)
+        (root / "inbox" / "backend-development" / "one.png").write_bytes(b"one")
+        (root / "inbox" / "backend-development" / "two.png").write_bytes(b"two")
+
+        def fake_extract(item, req, item_root, emit, cancel_event):
+            emit({"event": "run_started", "ts": "t", "kind": "image"})
+            suffix = "One" if item["name"] == "one.png" else "Two"
+            return {
+                "kind": "image",
+                "title": f"Deploy {suffix}",
+                "items": [{
+                    "category": "Instructions",
+                    "title": f"Deploy {suffix}",
+                    "summary": f"Deploy procedure {suffix}.",
+                    "sub_points": [f"Step {suffix}"],
+                    "tags": ["deployment"],
+                }],
+            }
+
+        with mock.patch.object(inbox, "_extract_item", fake_extract):
+            summary = inbox.process_inbox(request)
+        self.assertEqual(summary["processed"], 2)
+        domain_dir = root / "domains" / "backend-development"
+        self.assertTrue((domain_dir / "CONTEXT.md").is_file())
+        self.assertTrue((domain_dir / "MEMORY.md").is_file())
+        skill_path = domain_dir / "skills" / "_staging" / "deployment" / "SKILL.md"
+        self.assertTrue(skill_path.is_file())
+        self.assertFalse((domain_dir / "skills" / "deployment" / "SKILL.md").exists())
+        context_text = (domain_dir / "CONTEXT.md").read_text(encoding="utf-8")
+        self.assertIn("## Staged Skills (Pending Human Review)", context_text)
+        self.assertIn("skills/_staging/deployment/SKILL.md", context_text)
+        self.assertIn("Deploy One", context_text)
+        self.assertIn("Deploy Two", context_text)
+        self.assertEqual(summary["context"][0]["staged_skills"], 1)
+        self.assertEqual(summary["context"][0]["active_skills"], 0)
 
     def test_real_image_and_bundle_adapters(self):
         root = self._root("real-hub")
