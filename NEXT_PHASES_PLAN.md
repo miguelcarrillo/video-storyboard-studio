@@ -114,19 +114,27 @@ knowledge-hub/
 
 ---
 
-### Phase 4: Co-Evolving Agent Memory, Reusable Skills & Cross-Tool AI Context
+### Phase 4: Co-Evolving Agent Memory, Reusable Skills & Cross-Tool AI Context (✅ Completed in M4)
 **Goal:** Enable the extraction pipeline to maintain compact, trustworthy domain context, decision memory, and candidate skills usable across any CLI agent, chat model, or coding workflow.
 
-* **Key Deliverables:**
-  * **Tiered Domain Context (`CONTEXT.md` + `MEMORY.md`):**
-    * Keep `CONTEXT.md` strictly capped (~150–250 lines) as a "hot" entrypoint containing the domain's current baseline stack, active goals, rules, and pointers to key wiki notes.
-    * Maintain `MEMORY.md` (or structured `memory.json`) separating **Validated Baseline** from **Active Experiments** and **Ruled-Out Approaches** (e.g., tools/stacks tested and rejected, with reasons).
-  * **Candidate Skill Drafting (`_staging_skills/`):**
-    * When recurring procedural patterns appear across ≥2 sources (e.g., a repeatable deployment checklist, debugging workflow, or animation pipeline), draft a modular `SKILL.md` into `shared/_staging_skills/` or `domains/<domain>/skills/_staging/`.
-    * Require lightweight human approval/promotion before a staged skill becomes active, preventing noisy extractions from polluting future agent behavior.
-  * **Cross-Tool Bridges:**
-    * Provide thin adapter templates so different tools (OpenCode, Claude/Gemini CLIs, coding agents) read `shared/CONTEXT_INDEX.md` and the active domain's `CONTEXT.md` on startup—allowing queries like *"let's test an alternative stack or workflow"* to operate safely against your established baseline.
-* **Exit Criteria:** Starting a session in any external AI CLI or chat tool with a domain's `CONTEXT.md` immediately grounds the assistant in your current baseline, prior experiments, and linked wiki notes without manual re-explanation.
+* **Delivered:**
+  * **Tiered Domain Context (`CONTEXT.md` + `MEMORY.md` + `memory.json`, `pipeline/context.py`):**
+    * `CONTEXT.md` is the strict, line-capped hot entrypoint (default 240, hard ceiling 250 lines) with Current Baseline, Active Goals & Experiments, Rules & Guardrails (Pitfall wiki links), Ruled-Out Approaches, Active Skills, Staged Skills (explicitly unapproved), Key Wiki Notes (`[[wikilinks]]`), Companion Storyboards, and Related Files. Truncation adds an explicit pointer to `wiki/`, `MEMORY.md`, and `skills/`; unchanged content preserves `updated_at` and is not rewritten.
+    * `memory.json` is canonical structured memory with `baseline` (Validated Baseline), `experiments` (Active Experiments), and `ruled_out` (Ruled-Out Approaches); `MEMORY.md` is a readable mirror. CLI `memory add/list/remove` manages entries with titles, details, sources, tags, and timestamps; same-title updates merge sources/tags non-destructively.
+    * Auto memory entries derive from wiki notes with memory-ish tags (`baseline/validated/standard/decision/stack/architecture/best-practice/recommended/adopt`, `experiment/experimental/active-experiment/poc/prototype/trial/spike`, `ruled-out/rejected/avoid/anti-pattern/deprecated/do-not-use`), move sections when tags change, and are marked `*(auto)*`.
+  * **Candidate Skill Drafting (`pipeline/skills.py`):**
+    * Recurring procedural patterns — wiki notes in `Process/Workflow` or `Instructions` sharing a non-generic topical tag or title token across **≥2 distinct raw capture sources** — are drafted into modular `domains/<domain>/skills/_staging/<slug>/SKILL.md` files with description, numbered procedure, related wiki links, guardrail pitfalls, sources, and review commands.
+    * Staging is idempotent (timestamps preserved on unchanged content; updates in place when notes change). Nothing is activated automatically.
+    * Explicit human approval/rejection: `skills approve` promotes to `domains/<domain>/skills/<slug>/SKILL.md` (`status: active`, `approved_by: human`, `approved_at`, active body); `skills reject` moves to `skills/_rejected/<slug>/SKILL.md` (`status: rejected`, reason). Active/rejected slugs are never re-staged.
+  * **Cross-Tool Bridges (`pipeline/bridges.py`):**
+    * `shared/adapters/` receives thin templates: `AGENTS.md` (OpenCode/generic coding agents), `CLAUDE.md`, `GEMINI.md`, `AGENT_CONTEXT.md`, and `README.md`.
+    * Templates point tools to `shared/CONTEXT_INDEX.md`, active domain `CONTEXT.md` + `MEMORY.md`, wiki links/storyboards, and approved skills; they mark `_staging` skills as unapproved and define safe rules (consult baseline/ruled-out before proposing alternatives, frame alternatives as Active Experiments, record settled decisions with `context memory add`). `context bridge` renders a concrete file for a domain/target/output path.
+  * **CLI + Inbox + TUI:**
+    * `python -m pipeline context` (`pipeline/context_cli.py`: `init`, `sync`, `memory add/list/remove`, `skills list/sync/approve/reject`, `bridge`, `bridges`).
+    * Successful `python -m pipeline inbox` passes auto-refresh memory/context/skills for existing domains and emit `context_synced` events; `inbox --init` also writes bridge templates.
+    * New TUI **Context** tab (domain + CONTEXT.md/MEMORY.md selection, Sync Context, preview, open selected doc) and **Skills** tab (staged/active/rejected table, preview, Approve/Promote, Reject, Open SKILL.md) share hub path settings and the existing `CONTEXT.md` line-cap setting.
+  * **Tests:** Offline coverage for memory CRUD/aliases/auto-sync/idempotence, context rendering/line caps/storyboards/skills pointers, skill detection (tags + title-token fallback, source threshold, idempotent update), approval/rejection/no-restage, bridge rendering/templates, context CLI, inbox auto-sync/staging, and TUI Context/Skills review flows.
+* **Exit Criteria:** Starting a session in any external AI CLI or chat tool with a domain's `CONTEXT.md` immediately grounds the assistant in your current baseline, prior experiments, and linked wiki notes without manual re-explanation. (Met; enforced by `CONTEXT.md` templates, bridge adapters, and offline tests.)
 
 ---
 
@@ -138,4 +146,5 @@ knowledge-hub/
 | **M2 ✅** | Screenshot/image notes + subfolder `--batch-mode bundle` two-pass Markdown guides (images-only in M2) | Turn screenshot sets/topic folders into clean, deduplicated notes and guides |
 | **M2.5 ✅** | Textual TUI v0.1 over `pipeline/service.py` + `pipeline/events.py` | Local job runner/queue/log UI for video, image and bundle jobs |
 | **M3 ✅** | `inbox/` watcher/runner + state tracking + Obsidian `[[wikilink]]` writer + TUI Inbox/Wiki screens | Automated personal wiki with bidirectional storyboard links |
-| **M4 (next)** | Domain `CONTEXT.md` / `MEMORY.md` updater + staged skill generator + TUI review screens | Cross-tool AI memory & reusable skills across all projects |
+| **M4 ✅** | Domain `CONTEXT.md` / `MEMORY.md` updater + staged skill generator + bridge templates + TUI Context/Skills review screens | Cross-tool AI memory & reusable skills across all projects |
+| **Next** | Optional local web UI / richer review workflows over the service + inbox + context/skills layer | Browser-based queue/wiki/context review |

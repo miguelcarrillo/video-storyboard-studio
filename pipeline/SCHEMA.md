@@ -68,8 +68,33 @@ Inbox processing maps normalized video moments, image-note items and bundle item
 
 Body sections: `## Key Points` (union bullets), `## Related` (valid reciprocal `[[Note Title]]` links within the same domain), `## Sources` (storyboard links + source labels). MOC notes use `kind: moc`, `topic`, `tags: [moc, <tag>]` and list member notes; they are excluded from note counts and linking. Companion HTML storyboards contain an idempotent `<section id="wiki-links">` backlink block pointing to `../wiki/<note-file>`.
 
+## Domain memory/context/skill contracts (M4)
+
+### `memory.json` (`pipeline/context.py`)
+
+```json
+{
+  "version": 1,
+  "domain": "backend-development",
+  "updated_at": "ISO-8601",
+  "baseline": [{"id": "use-fastapi", "title": "Use FastAPI", "details": "...", "sources": ["processed/..."], "tags": ["python"], "auto": false, "created_at": "...", "updated_at": "..."}],
+  "experiments": [],
+  "ruled_out": []
+}
+```
+
+- Sections are fixed: `baseline` (Validated Baseline), `experiments` (Active Experiments), `ruled_out` (Ruled-Out Approaches). CLI aliases such as `validated-baseline`, `experiment`, and `ruled-out` normalize to these keys.
+- `MEMORY.md` is a generated readable mirror of the three sections; `CONTEXT.md` is a generated strict-capped entrypoint (`kind: domain_context`, default 240 / max 250 lines) summarizing baseline, experiments, guardrails, ruled-out approaches, skills, key wiki notes, and storyboards. Both preserve `updated_at` and avoid rewriting unchanged content.
+
+### `SKILL.md` (`pipeline/skills.py`)
+
+- Staged: `domains/<domain>/skills/_staging/<slug>/SKILL.md`; active: `domains/<domain>/skills/<slug>/SKILL.md`; rejected: `domains/<domain>/skills/_rejected/<slug>/SKILL.md`.
+- Frontmatter: `name`, `title`, `description`, `domain`, `kind: "skill"`, `status: staged|active|rejected`, `tags`, `sources`, `source_notes`, `schema_version: 1`, `generated_by`, `created_at`, `updated_at`, plus optional `approved_at`, `approved_by`, `rejected_at`, `rejection_reason`.
+- Body sections: `## When To Use`, `## Procedure` (numbered steps), `## Related Wiki Notes` (`[[wikilinks]]`), optional `## Guardrails` (related Pitfall notes), `## Sources`, and a review/rejection section. Only human `approve`/`reject` changes lifecycle state; active/rejected slugs are excluded from future staging.
+- Cross-tool bridges (`pipeline/bridges.py`) are Markdown bootstrap files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `AGENT_CONTEXT.md`) instructing external tools to read `shared/CONTEXT_INDEX.md`, `domains/<domain>/CONTEXT.md`, and `MEMORY.md` before acting.
+
 ## Notes
 
 - Serialization is UTF-8 JSON; key order for normalized items follows `NORMALIZED_ITEM_FIELDS`.
 - Existing `storyboard.json` v1 remains unchanged for backwards compatibility; consumers can adapt moments with `normalized_item_from_moment`.
-- M2 image extraction emits `kind: "image_note"` items; bundle pass 2 consumes pass-1 normalized items and produces a bundle document; M3 wiki synthesis (`pipeline/inbox.py` + `pipeline/wiki.py`) consumes normalized items and bundle documents deterministically and tracks inbox content hashes in `state.json`.
+- M2 image extraction emits `kind: "image_note"` items; bundle pass 2 consumes pass-1 normalized items and produces a bundle document; M3 wiki synthesis (`pipeline/inbox.py` + `pipeline/wiki.py`) consumes normalized items and bundle documents deterministically and tracks inbox content hashes in `state.json`; M4 context/memory/skills (`pipeline/context.py`, `pipeline/skills.py`, `pipeline/bridges.py`) consume wiki notes/documents and produce `CONTEXT.md`, `MEMORY.md`/`memory.json`, staged/active `SKILL.md`, and cross-tool bridge files.

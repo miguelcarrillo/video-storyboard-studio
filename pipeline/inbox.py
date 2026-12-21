@@ -17,6 +17,11 @@ Drop raw captures (videos, screenshots, topic image folders) into
   ``domains/<domain>/storyboards/``;
 - archives completed raw inputs under ``processed/`` (preserving relative paths
   with collision-safe suffixing).
+
+After the wiki sync, the M4 pipeline automatically refreshes each domain's
+``memory.json`` / ``MEMORY.md`` / ``CONTEXT.md`` and stages recurring skill
+candidates (``pipeline.context`` + ``pipeline.skills``); nothing is promoted to
+active without human approval.
 """
 
 from __future__ import annotations

@@ -50,8 +50,9 @@ The same pipeline also works on **screenshots** (one clean Markdown note per ima
 - **Screenshot/image notes** — pHash-deduped screenshots are analyzed with vision via OpenCode (`prompts/screenshot_final.md`) into normalized `image_note` items: a simple image usually yields one item, while a dense/composite image can yield multiple atomic items. Each image gets a clean Markdown note with YAML frontmatter (`source`, `captured_at` from EXIF/mtime, `category`, `tags`) and zero visual narration.
 - **Two-pass image bundle guides** — in `--batch-mode bundle`, each immediate subfolder of `--inputs-dir` becomes one topic bundle: pass 1 extracts cached per-image items, pass 2 merges overlapping points, enforces logical ordering (Concept → Process/Workflow → Comparison → Pitfalls → References/Diagrams), validates `source_refs` against real filenames, and renders one coherent Markdown guide. Loose images in the top-level folder remain individual notes.
 - **Content-based output filenames** — image notes and bundle guides default to an ASCII slug of the generated title (e.g. `IMG_8126_cropped.md` → `rol-del-design-engineer-puente-entre-diseno-y-desarrollo.md`), with `--filename-mode source` for original stems and `--slug-max-length` to cap length. Video HTML output remains source-stem based. Collisions get deterministic `-2`, `-3` suffixes via `work/_outputs.json`; renamed unmodified outputs are cleaned up while user-edited files are kept and logged.
-- **Textual TUI** — optional local terminal UI (`python -m pipeline tui`) over the headless service/events layer: Run tab for video/image/bundle jobs, Jobs queue with progress + active-job cancel, live Events log, Outputs browser, and Inbox/Wiki browsers (scan/process inbox, browse wiki notes + preview + open in default app) with a Settings form mirroring the CLI flags.
+- **Textual TUI** — optional local terminal UI (`python -m pipeline tui`) over the headless service/events layer: Run tab for video/image/bundle jobs, Jobs queue with progress + active-job cancel, live Events log, Outputs browser, Inbox/Wiki browsers (scan/process inbox, browse notes + preview + open), Context/Skills review tabs (sync/preview CONTEXT.md/MEMORY.md, approve/reject staged skills), and a Settings form mirroring the CLI flags.
 - **Periodic inbox processor + Obsidian-compatible wiki (M3)** — `python -m pipeline inbox` scans `inbox/<domain>/...` (or auto-classifies `inbox/` / `inbox/unclassified/` via `shared/CONTEXT_INDEX.md`), hashes items against an idempotent `state.json` registry, runs the existing video/image/bundle extraction pipelines under hidden provenance logs (`work/_logs/`), writes atomic `domains/<domain>/wiki/<Note Title>.md` notes with valid reciprocal `[[wikilinks]]`, generates `MOC - <tag>.md` Map of Content indexes when a topic tag reaches 5 notes, links wiki notes bidirectionally with companion HTML storyboards (`[Open Visual Storyboard](../storyboards/<stem>.html)` + `#wiki-links` backlinks), and archives completed raw inputs under `processed/`.
+- **Domain context, memory tiers, skills & bridges (M4)** — each domain gets a strictly line-capped hot `CONTEXT.md` (default 240 / max 250 lines), readable `MEMORY.md` + structured `memory.json` separating **Validated Baseline**, **Active Experiments**, and **Ruled-Out Approaches**, recurring procedural patterns drafted as modular staged `SKILL.md` candidates requiring explicit human approval/rejection (never auto-activated), and thin cross-tool bridge templates for OpenCode/AGENTS.md, Claude/CLAUDE.md, Gemini CLI and generic agents.
 - **Local preprocessing** — only the synthesis step calls OpenCode; audio extraction, frame filtering, transcription, image hashing, and resizing stay on your machine.
 
 ---
@@ -262,9 +263,11 @@ Tabs:
 - **Outputs** — HTML/Markdown files in the current output directory, **Refresh Outputs**, and **Open Selected Output** in the OS default app.
 - **Inbox** — **Scan Inbox** lists discovered inbox items with explicit/auto routing, new/modified/unchanged hash status, and SHA-256 prefix; **Process Inbox** queues one idempotent inbox pass on the same sequential worker (with progress, live events, cancellation through **Cancel Active Job**); **Open Hub** opens the configured hub root.
 - **Wiki** — domain filter, table of atomic notes/MOCs (domain, kind, title, tags, file), raw Markdown preview, **Refresh Wiki**, and **Open Selected Note** in the OS default app.
-- **Settings** — all main CLI options: paths/prompts, knowledge hub root + inbox/processed/domains/shared/state paths, MOC threshold, fallback domain, archive/force switches, OpenCode model/server/output language, max width, pHash threshold, max retries, force rechunk, filename mode/slug length, Whisper model/device, sample FPS, chunk mode/threshold/seconds/overlap, skip prep.
+- **Context** — domain selector + **CONTEXT.md / MEMORY.md** document toggle, **Sync Context** (rebuild memory/context/skills from the wiki), raw Markdown preview, and **Open Selected Doc** in the OS default app.
+- **Skills** — review table of staged/active/rejected skills (domain, state, slug, title, updated), raw `SKILL.md` preview, **Approve / Promote** (staged → active), **Reject** (staged → `_rejected`, never re-staged), **Open SKILL.md**, and **Refresh Skills**.
+- **Settings** — all main CLI options: paths/prompts, knowledge hub root + inbox/processed/domains/shared/state paths, MOC threshold, fallback domain, archive/force switches, `CONTEXT.md` line cap, OpenCode model/server/output language, max width, pHash threshold, max retries, force rechunk, filename mode/slug length, Whisper model/device, sample FPS, chunk mode/threshold/seconds/overlap, skip prep.
 
-The TUI contains no pipeline logic: it builds service requests (`VideoJobRequest` / `ImageJobRequest` / `BundleJobRequest` / `InboxRequest`) and calls `pipeline.service` / `pipeline.inbox` with `quiet=True`, persisting job state/events under `work/_jobs/` and inbox provenance under `work/_logs/`. Keyboard: `Ctrl+Q` quits.
+The TUI contains no pipeline logic: it builds service requests (`VideoJobRequest` / `ImageJobRequest` / `BundleJobRequest` / `InboxRequest`) and calls `pipeline.service`, `pipeline.inbox`, `pipeline.context`, and `pipeline.skills` directly, persisting job state/events under `work/_jobs/` and inbox provenance under `work/_logs/`. Keyboard: `Ctrl+Q` quits.
 
 ---
 
@@ -313,7 +316,63 @@ Behavior:
 - **Map of Content indexes** — when a topic tag appears on at least 5 generated notes (`--moc-min-notes`), a lightweight `MOC - <tag>.md` index is created/updated with links to those notes; MOCs are excluded from note counts and related-link computation.
 - **Bidirectional storyboards** — videos become companion `domains/<domain>/storyboards/<stem>.html` with frames copied to `storyboards/assets/<stem>/`; wiki notes include `[Open Visual Storyboard](../storyboards/<stem>.html)` and the HTML gets a `#wiki-links` section linking back to its generated wiki notes.
 - **Archive + hidden provenance** — completed raw inputs move to `processed/<domain>/...` preserving relative paths (collision-safe `-<hash8>` suffixes keep older archived versions; identical re-drops are deduplicated). Each item's `trajectory.json`, extraction `events.jsonl`, and `run.json` stay under `work/_logs/<item>/` so the Obsidian vault stays clean. `--no-archive` keeps raw inputs in `inbox/`.
-- **Events** — `--events-jsonl` emits `inbox_scan_completed`, `inbox_item_started` / `inbox_item_completed` / `inbox_item_skipped` / `inbox_item_failed`, `inbox_domain_routed`, `wiki_note_written`, `wiki_storyboard_linked`, `wiki_synced`, `inbox_run_completed` plus wrapped extraction events (each with `item`).
+- **Events** — `--events-jsonl` emits `inbox_scan_completed`, `inbox_item_started` / `inbox_item_completed` / `inbox_item_skipped` / `inbox_item_failed`, `inbox_domain_routed`, `wiki_note_written`, `wiki_storyboard_linked`, `wiki_synced`, `context_synced`, `inbox_run_completed` plus wrapped extraction events (each with `item`).
+
+---
+
+## Domain context, memory tiers, skills & bridges (M4)
+
+M4 turns the wiki into reusable grounding for any external AI tool while keeping human control over what becomes "truth".
+
+### Per-domain files
+
+```text
+domains/<domain>/
+├── CONTEXT.md                          # hot entrypoint (strictly capped, default <= 240 / max 250 lines)
+├── MEMORY.md                           # readable mirror of the 3 memory tiers
+├── memory.json                         # canonical structured memory
+├── wiki/                               # M3 atomic notes + MOCs
+├── storyboards/                        # companion HTML storyboards + assets
+└── skills/
+    ├── <slug>/SKILL.md                 # approved ACTIVE skills
+    ├── _staging/<slug>/SKILL.md        # candidates awaiting explicit human review
+    └── _rejected/<slug>/SKILL.md       # rejected candidates (audit trail; never re-staged)
+```
+
+### Commands
+
+```powershell
+# Scaffold hub + shared/adapters bridge templates + refresh context
+python -m pipeline context init --domain backend-development
+
+# Rebuild memory (tag-derived), staged skills, MEMORY.md and CONTEXT.md
+python -m pipeline context sync [--domain backend-development] [--max-context-lines 240]
+
+# Manage structured memory tiers:
+python -m pipeline context memory add --domain backend-development --section baseline `
+  --title "Use FastAPI" --details "Primary API framework." --source "processed/backend-development/api.mp4" --tag python
+python -m pipeline context memory list --domain backend-development [--json]
+python -m pipeline context memory remove --domain backend-development --section baseline --entry "Use FastAPI"
+
+# Review staged skills:
+python -m pipeline context skills list [--domain backend-development] [--json]
+python -m pipeline context skills sync [--domain backend-development]
+python -m pipeline context skills approve --domain backend-development --slug deployment
+python -m pipeline context skills reject --domain backend-development --slug debugging --reason "Too noisy"
+
+# Cross-tool bridges:
+python -m pipeline context bridges
+python -m pipeline context bridge --target claude --domain backend-development --output .\CLAUDE.md
+```
+
+### Behavior
+
+- **Tiered memory (`memory.json` + `MEMORY.md`)** — three explicit sections: **Validated Baseline**, **Active Experiments**, and **Ruled-Out Approaches**. Entries carry title, details, sources, tags, and timestamps. `memory.json` is canonical; `MEMORY.md` is regenerated as a readable mirror. CLI additions and wiki tag-derived entries (`baseline`, `validated`, `standard`, `decision`, `stack`, `architecture`, `best-practice`, `recommended`, `adopt`; `experiment`, `experimental`, `poc`, `prototype`, `trial`, `spike`; `ruled-out`, `rejected`, `avoid`, `anti-pattern`, `deprecated`, `do-not-use`) are merged without duplicating titles; auto entries keep an `*(auto)*` marker.
+- **`CONTEXT.md` hot entrypoint** — generated with Current Baseline, Active Goals & Experiments, Rules & Guardrails (Pitfall wiki links), Ruled-Out Approaches, Active Skills, Staged Skills (explicitly unapproved), Key Wiki Notes (`[[wikilinks]]`), Companion Storyboards (relative links), and Related Files. Strictly capped at `--max-context-lines` (default 240, hard ceiling 250); if content exceeds the cap, sections are bounded and the tail is truncated with an explicit pointer to `wiki/`, `MEMORY.md`, and `skills/`. Rendering is idempotent: unchanged content keeps its `updated_at` and is not rewritten.
+- **Candidate skill drafting** — recurring procedural patterns (wiki notes in `Process/Workflow` or `Instructions` sharing a non-generic topical tag or title token across **at least 2 distinct raw capture sources**) are drafted into `skills/_staging/<slug>/SKILL.md` with description, numbered procedure (union of note key points), related wiki links, optional guardrail pitfalls, sources, and review commands. Staging is idempotent (timestamps preserved on unchanged content). Approved or rejected slugs are not re-staged automatically.
+- **Human approval/rejection** — `skills approve` moves `_staging/<slug>` to active `skills/<slug>/SKILL.md` with `status: active`, `approved_by: human`, `approved_at`, and an active status body; `skills reject` moves it to `skills/_rejected/<slug>/SKILL.md` with `status: rejected` and reason. Nothing is activated automatically by inbox or sync.
+- **Inbox integration** — every successful `python -m pipeline inbox` pass automatically refreshes memory/context/skills for existing domains (`context_synced` event) and preserves unchanged files/timestamps.
+- **Cross-tool bridges** — `shared/adapters/` gets thin templates: `AGENTS.md` (OpenCode / generic coding agents), `CLAUDE.md` (Claude / Claude Code), `GEMINI.md` (Gemini CLI), `AGENT_CONTEXT.md` (generic prompt snippet), and a README. Each tells the tool to read `shared/CONTEXT_INDEX.md`, confirm the active domain, read `CONTEXT.md` then `MEMORY.md`, follow wiki links/storyboards, ignore `_staging` skills, check baseline/ruled-out before proposing alternatives, frame alternatives as experiments, and record settled decisions via `context memory add`. `context bridge` renders a concrete version for a domain/output path.
 
 ---
 
@@ -400,6 +459,7 @@ The CLI is a thin wrapper over a headless core designed for Textual TUI and loca
 
 - **Textual TUI** — `pipeline/tui.py` + `python -m pipeline tui` provides Run/Jobs/Events/Outputs/Inbox/Wiki/Settings tabs over the same service requests, inbox processor, and event callbacks.
 - **Inbox + wiki core** — `pipeline/inbox.py` implements discovery, SHA-256 state registry, domain routing, archiving and orchestration (`InboxRequest`, `process_inbox`, `discover_inbox_items`, `init_hub`, `classify_domain`); `pipeline/wiki.py` implements atomic note upserts, reciprocal `[[wikilinks]]`, MOCs, storyboard backlink injection, and user-note protection (`WikiStore`); `pipeline/inbox_cli.py` backs `python -m pipeline inbox`.
+- **Context + skills + bridges** — `pipeline/context.py` implements memory CRUD/sync, `MEMORY.md`, capped `CONTEXT.md` rendering and `sync_domains`; `pipeline/skills.py` implements candidate detection, staging, `approve`/`reject` promotion and listing; `pipeline/bridges.py` renders/writes cross-tool adapter files; `pipeline/context_cli.py` backs `python -m pipeline context`.
 - **Structured events** — `--events-jsonl` prints one JSON object per line with `event`, `ts`, and payload fields. Video lifecycle events (`run_started`, `prep_*`, `single_shot_*`, `chunk_plan`, `chunk_attempt`, `chunk_reused`, `chunk_completed`, ...) share the stream with image/bundle events (`image_discovered` equivalents via run start, `image_prepare_started`, `image_extraction_attempt`, `image_extraction_completed`, `image_reused`, `image_duplicate_skipped`, `bundle_plan`, `bundle_pass1_item_done`, `bundle_pass1_completed`, `bundle_pass2_attempt`, `bundle_pass2_completed`, ..., `artifacts_written`, `run_completed`, `run_cancelled`, `run_failed`). `pipeline/events.py` provides `Reporter` for callbacks or JSONL.
 - **Service/job layer** — `pipeline/service.py` exposes `VideoJobRequest` (`run_job` / `run_video`), `ImageJobRequest` (`run_image_job`), `BundleJobRequest` (`run_bundle_job`), plus `list_inputs`, `list_bundle_dirs`, `list_prepared_work`, `job_status`, `list_jobs`, and `job_events`. Each job persists state to `work/_jobs/<job_id>.json` and its event stream to `work/_jobs/<job_id>.events.jsonl`; pass a `threading.Event` as `cancel_event` to cancel between chunks/images/passes (completed caches remain for resume).
 - **Normalized item schema** — `pipeline/schema.py` defines the versioned canonical item contract shared by video moments and image notes, plus the bundle document contract, with adapters (`normalized_item_from_moment`) and validation (`normalize_item`, `validate_bundle_response`). See [`pipeline/SCHEMA.md`](pipeline/SCHEMA.md).
@@ -431,7 +491,7 @@ result = run_bundle_job(bundle_req)
 
 ## Tests and CI
 
-The repository includes an offline `unittest` suite covering time-window slicing, chunk cache invalidation, parsing/validation, merging, prompt construction, HTML/Markdown rendering, image metadata/EXIF/pHash dedupe, image extraction caching, two-pass bundle merge/source validation, content-based filename slugging/collision/rename cleanup, service jobs/cancellation, Textual TUI request building/queue/cancel/output/Inbox/Wiki actions, inbox discovery/state/archive/routing/cancellation, wiki upsert/wikilinks/MOCs/storyboard backlinks, and pipeline orchestration. It needs no ffmpeg, Whisper model, or OpenCode server:
+The repository includes an offline `unittest` suite covering time-window slicing, chunk cache invalidation, parsing/validation, merging, prompt construction, HTML/Markdown rendering, image metadata/EXIF/pHash dedupe, image extraction caching, two-pass bundle merge/source validation, content-based filename slugging/collision/rename cleanup, service jobs/cancellation, Textual TUI request building/queue/cancel/output/Inbox/Wiki/Context/Skills actions, inbox discovery/state/archive/routing/cancellation, wiki upsert/wikilinks/MOCs/storyboard backlinks, M4 memory CRUD/auto-sync/context line caps, skill staging/approval/rejection, bridge templates, and pipeline orchestration. It needs no ffmpeg, Whisper model, or OpenCode server:
 
 ```powershell
 python -m unittest discover -v
@@ -493,7 +553,10 @@ video-storyboard-studio/
 │   ├── render_md.py           # YAML frontmatter + Markdown renderers
 │   ├── inbox.py + inbox_cli.py # M3 inbox processor, state registry, routing, archiving, CLI
 │   ├── wiki.py                # M3 Obsidian wiki: atomic notes, wikilinks, MOCs, storyboard links
-│   ├── tui.py + __main__.py   # Textual TUI (`python -m pipeline tui` / `inbox`)
+│   ├── context.py + context_cli.py # M4 CONTEXT/MEMORY tiers, line cap, sync, CLI
+│   ├── skills.py              # M4 candidate SKILL.md staging + human approve/reject
+│   ├── bridges.py             # M4 OpenCode/Claude/Gemini/generic bridge templates
+│   ├── tui.py + __main__.py   # Textual TUI (`python -m pipeline tui` / `inbox` / `context`)
 │   ├── prompts.py / opencode.py / errors.py
 ├── system-design/             # Design tokens, font, component kit, brand assets
 ├── docs/screenshots/          # README screenshots (synthetic demo storyboard)
@@ -521,7 +584,8 @@ This repository is evolving from a standalone video-to-storyboard generator into
 2. **M2 ✅** — Screenshot/image notes + two-pass image-folder bundle guides (Markdown; images-only bundles).
 3. **M2.5 ✅** — Textual TUI v0.1 on top of the headless service/events layer (Run, Jobs/cancel, Events, Outputs, Settings).
 4. **M3 ✅** — Periodic inbox processor + Obsidian-compatible wiki (`state.json`, domain routing, `[[wikilinks]]`, MOC indexes, bidirectional storyboard links, TUI Inbox/Wiki screens).
-5. **M4 (next)** — Domain `CONTEXT.md` / `MEMORY.md`, staged reusable skills, and cross-tool AI context bridges.
+5. **M4 ✅** — Domain `CONTEXT.md` / `MEMORY.md` tiers, staged skill drafting with human review/promotion, cross-tool AI context bridges, and TUI Context/Skills review screens.
+6. **Next** — Optional local web UI / richer review workflows over the same headless service/context/skills layer.
 
 Full details: [`NEXT_PHASES_PLAN.md`](NEXT_PHASES_PLAN.md).
 
@@ -530,7 +594,7 @@ Full details: [`NEXT_PHASES_PLAN.md`](NEXT_PHASES_PLAN.md).
 ## Notes
 
 - Local artifacts (`work/`, `output/`, `videos/`, `videos_*/`, `raw_sources/`, screenshots, `inbox/`, `processed/`, `domains/`, `shared/`, `state.json`) are intentionally ignored by Git — they are large and may contain copyrighted or personal content.
-- Video processing needs ffmpeg + faster-whisper; image/bundle processing needs only Pillow/ImageHash/OpenCode (no ffmpeg/Whisper). Both need a working OpenCode setup for synthesis; `python -m pipeline inbox` reuses those extractors and adds deterministic Markdown wiki synthesis (no extra model call for wiki linking).
+- Video processing needs ffmpeg + faster-whisper; image/bundle processing needs only Pillow/ImageHash/OpenCode (no ffmpeg/Whisper). Both need a working OpenCode setup for synthesis; `python -m pipeline inbox` reuses those extractors and adds deterministic Markdown wiki synthesis, memory/context/skill staging, and bridge generation (no extra model call for wiki linking, memory sync, or skill drafting).
 - M2 bundles are images-only; mixed video+image bundles are deferred. Captured image notes/bundles are Markdown only (HTML bundle output is deferred).
 - Example commands are shown for Windows PowerShell; the Python pipeline itself is cross-platform.
 
