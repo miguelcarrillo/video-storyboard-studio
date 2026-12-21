@@ -42,8 +42,10 @@ from textual.widgets import (
     TabPane,
 )
 
+from pipeline import context as context_core
 from pipeline import inbox as inbox_core
 from pipeline import service as jobs
+from pipeline import skills as skills_core
 from pipeline.errors import PipelineCancelled
 from pipeline.wiki import WikiStore
 
@@ -116,6 +118,13 @@ class StoryboardTUI(App[None]):
     #wiki-domain { width: 32; margin-right: 1; }
     #wiki-table { height: 2fr; }
     #wiki-preview { height: 1fr; margin-top: 1; border: round $primary; }
+    #context-summary, #skills-summary { margin: 0 0 1 0; color: $text-muted; height: auto; }
+    #context-filter-row, #skills-filter-row { height: auto; margin: 0 0 1 0; }
+    #context-domain { width: 28; margin-right: 1; }
+    #context-doc { width: 18; margin-right: 1; }
+    #context-preview { height: 1fr; border: round $primary; }
+    #skills-table { height: 2fr; }
+    #skills-preview { height: 1fr; margin-top: 1; border: round $primary; }
     """
 
     def __init__(self) -> None:
@@ -127,6 +136,9 @@ class StoryboardTUI(App[None]):
         self._inbox_request: inbox_core.InboxRequest | None = None
         self._wiki_notes: list[dict[str, Any]] = []
         self._wiki_domain_filter = "__all__"
+        self._context_domain_filter = "__all__"
+        self._context_doc_mode = "context"
+        self._skills_records: list[dict[str, Any]] = []
         self._queue: deque[tuple[str, str, Any]] = deque()
         self._queue_lock = threading.Lock()
         self._worker_alive = False
@@ -201,6 +213,23 @@ class StoryboardTUI(App[None]):
                 yield Static("Wiki: no domains yet", id="wiki-summary")
                 yield DataTable(id="wiki-table", cursor_type="row", zebra_stripes=True)
                 yield RichLog(id="wiki-preview", wrap=True, highlight=False, max_lines=500)
+            with TabPane("Context", id="tab-context"):
+                with Horizontal(id="context-filter-row"):
+                    yield Select([("No domains yet", "__all__")], value="__all__", allow_blank=False, id="context-domain")
+                    yield Select([("CONTEXT.md", "context"), ("MEMORY.md", "memory")], value="context", allow_blank=False, id="context-doc")
+                    yield Button("Sync Context", id="context-sync", variant="primary")
+                    yield Button("Open Selected Doc", id="context-open")
+                yield Static("Context: no domains yet", id="context-summary")
+                yield RichLog(id="context-preview", wrap=True, highlight=False, max_lines=2000)
+            with TabPane("Skills", id="tab-skills"):
+                with Horizontal(id="skills-filter-row"):
+                    yield Button("Refresh Skills", id="skills-refresh", variant="primary")
+                    yield Button("Approve / Promote", id="skills-approve")
+                    yield Button("Reject", id="skills-reject", variant="error")
+                    yield Button("Open SKILL.md", id="skills-open")
+                yield Static("Skills: none", id="skills-summary")
+                yield DataTable(id="skills-table", cursor_type="row", zebra_stripes=True)
+                yield RichLog(id="skills-preview", wrap=True, highlight=False, max_lines=1000)
             with TabPane("Settings", id="tab-settings"):
                 with VerticalScroll(id="settings-scroll"):
                     yield Label("Paths & Prompts", classes="section-title")
@@ -239,6 +268,7 @@ class StoryboardTUI(App[None]):
                     yield from self._labelled("MOC threshold (notes per topic tag)", Input(value="5", id="inbox-moc-min-notes"))
                     yield from self._labelled("Archive processed inputs", Switch(value=True, id="inbox-archive"))
                     yield from self._labelled("Force re-process unchanged items", Switch(value=False, id="inbox-force"))
+                    yield from self._labelled("CONTEXT.md line cap", Input(value="240", id="context-max-lines"))
 
                     yield Label("Video Settings", classes="section-title")
                     yield from self._labelled("Whisper model", Input(value="base", id="whisper-model"))
@@ -273,11 +303,16 @@ class StoryboardTUI(App[None]):
         self.query_one("#wiki-table", DataTable).add_columns(
             "Domain", "Kind", "Title", "Tags", "File"
         )
+        self.query_one("#skills-table", DataTable).add_columns(
+            "Domain", "State", "Slug", "Title", "Updated"
+        )
         self.query_one("#active-progress", ProgressBar).update(total=100, progress=0)
         self._refresh_jobs_table(reload_persisted=True)
         self._refresh_outputs_table()
         self._refresh_inbox_table(rescan=True, create=False)
         self._refresh_wiki_tables(update_domain_options=True)
+        self._refresh_context_tables(update_domain_options=True)
+        self._refresh_skills_table()
         self._update_queue_message()
 
     def on_unmount(self) -> None:
@@ -680,6 +715,8 @@ class StoryboardTUI(App[None]):
                 self._set_inbox_message(f"Inbox pass completed. Wiki: {row.get('output') or ''}")
                 self._refresh_inbox_table(rescan=True, create=False)
                 self._refresh_wiki_tables(update_domain_options=True)
+                self._refresh_context_tables(update_domain_options=True)
+                self._refresh_skills_table()
             else:
                 self._set_inbox_message(f"Inbox pass {status}" + (f": {error}" if error else ""))
         if status == "completed":
@@ -1149,6 +1186,249 @@ class StoryboardTUI(App[None]):
         else:
             self._set_inbox_message(f"Could not open hub root: {target}")
 
+    # ---------- context / memory / skills tables ----------
+
+    @staticmethod
+    def _discover_context_domains(domains_path: Path) -> list[str]:
+        root = Path(domains_path)
+        if not root.is_dir():
+            return []
+        return sorted(
+            child.name for child in root.iterdir()
+            if child.is_dir() and not child.name.startswith(".")
+        )
+
+    def _refresh_context_tables(self, update_domain_options: bool = True) -> None:
+        try:
+            request = self._build_inbox_request()
+        except Exception as exc:
+            try:
+                self.query_one("#context-summary", Static).update(f"Context error: {exc}")
+            except Exception:
+                pass
+            return
+        domains = self._discover_context_domains(request.domains_path)
+        if self._context_domain_filter not in domains:
+            self._context_domain_filter = domains[0] if domains else "__all__"
+        try:
+            domain_select = self.query_one("#context-domain", Select)
+            if update_domain_options:
+                options = [(domain, domain) for domain in domains] or [("No domains yet", "__all__")]
+                domain_select.set_options(options)
+                domain_select.value = self._context_domain_filter
+            doc_select = self.query_one("#context-doc", Select)
+            self._context_doc_mode = str(doc_select.value or "context")
+        except Exception:
+            pass
+        self._refresh_context_preview(request)
+
+    def _refresh_context_preview(self, request: inbox_core.InboxRequest | None = None) -> None:
+        try:
+            if request is None:
+                request = self._build_inbox_request()
+        except Exception as exc:
+            try:
+                self.query_one("#context-summary", Static).update(f"Context error: {exc}")
+            except Exception:
+                pass
+            return
+        domain = self._context_domain_filter
+        try:
+            preview = self.query_one("#context-preview", RichLog)
+            preview.clear()
+            if not domain or domain == "__all__":
+                self.query_one("#context-summary", Static).update(
+                    f"Context: no domains yet under {request.domains_path}"
+                )
+                return
+            ctx_path = context_core.context_path(request.domains_path, domain)
+            mem_path = context_core.memory_md_path(request.domains_path, domain)
+            path = mem_path if self._context_doc_mode == "memory" else ctx_path
+            ctx_lines = 0
+            if ctx_path.is_file():
+                ctx_lines = len(ctx_path.read_text(encoding="utf-8", errors="replace").splitlines())
+            memory = context_core.load_memory(request.domains_path, domain)
+            records = skills_core.list_skills(request.domains_path, domain)
+            active = sum(1 for record in records if record.get("status") == "active")
+            staged = sum(1 for record in records if record.get("status") == "staged")
+            exists_note = "" if path.is_file() else " (missing — click Sync Context)"
+            summary = (
+                f"Context: {domain} · {path.name}{exists_note} · CONTEXT {ctx_lines} line(s) · "
+                f"baseline {len(memory.get('baseline') or [])}, experiments {len(memory.get('experiments') or [])}, "
+                f"ruled_out {len(memory.get('ruled_out') or [])} · skills active {active}, staged {staged}"
+            )
+            self.query_one("#context-summary", Static).update(summary)
+            if path.is_file():
+                preview.write(path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            pass
+
+    def _sync_context_current(self) -> None:
+        try:
+            request = self._build_inbox_request()
+            max_lines = self._int_field("context-max-lines", "CONTEXT.md line cap", 20)
+        except Exception as exc:
+            self._notify(f"Sync failed: {exc}", "error")
+            return
+        domains = self._discover_context_domains(request.domains_path)
+        domain = self._context_domain_filter
+        if not domain or domain == "__all__":
+            if not domains:
+                self._notify("No domains yet. Process inbox items first or create a domain wiki note.", "warning")
+                return
+            domain = domains[0]
+        try:
+            summary = context_core.sync_domain_context(
+                request.domains_path,
+                domain,
+                max_context_lines=max_lines,
+            )
+            self._context_domain_filter = domain
+            self._refresh_context_tables(update_domain_options=True)
+            self._refresh_skills_table()
+            self._refresh_wiki_tables(update_domain_options=True)
+            self._notify(
+                f"Synced {domain}: context {summary['context_action']} ({summary['context_lines']} lines), "
+                f"memory {summary['memory_action']}, staged skills {summary['staged_skills']}.",
+                "information",
+            )
+        except Exception as exc:
+            self._notify(f"Sync failed: {exc}", "error")
+
+    def _open_selected_context_doc(self) -> None:
+        try:
+            request = self._build_inbox_request()
+        except Exception as exc:
+            self._notify(f"Could not open context doc: {exc}", "error")
+            return
+        domain = self._context_domain_filter
+        if not domain or domain == "__all__":
+            self._notify("Select a domain first.", "warning")
+            return
+        path = (
+            context_core.memory_md_path(request.domains_path, domain)
+            if self._context_doc_mode == "memory"
+            else context_core.context_path(request.domains_path, domain)
+        )
+        if not path.is_file():
+            self._notify(f"File not found: {path}. Click Sync Context first.", "warning")
+            return
+        if open_path(path):
+            self._notify(f"Opened {path.name}", "information")
+        else:
+            self._notify(f"Could not open {path}", "error")
+
+    def _refresh_skills_table(self) -> None:
+        try:
+            request = self._build_inbox_request()
+        except Exception as exc:
+            try:
+                self.query_one("#skills-summary", Static).update(f"Skills error: {exc}")
+            except Exception:
+                pass
+            return
+        try:
+            records = skills_core.list_skills(request.domains_path)
+            self._skills_records = records
+            table = self.query_one("#skills-table", DataTable)
+            table.clear(columns=False)
+            for record in records:
+                table.add_row(
+                    str(record.get("domain") or ""),
+                    str(record.get("status") or ""),
+                    str(record.get("slug") or ""),
+                    str(record.get("title") or ""),
+                    str(record.get("updated_at") or ""),
+                    key=str(record.get("path") or ""),
+                )
+            staged = sum(1 for record in records if record.get("status") == "staged")
+            active = sum(1 for record in records if record.get("status") == "active")
+            rejected = sum(1 for record in records if record.get("status") == "rejected")
+            self.query_one("#skills-summary", Static).update(
+                f"Skills: {len(records)} total ({staged} staged, {active} active, {rejected} rejected) "
+                f"under {request.domains_path}"
+            )
+            self._update_skills_preview()
+        except Exception as exc:
+            self._skills_records = []
+            try:
+                self.query_one("#skills-summary", Static).update(f"Skills error: {exc}")
+            except Exception:
+                pass
+
+    def _selected_skill(self) -> dict[str, Any] | None:
+        try:
+            index = self.query_one("#skills-table", DataTable).cursor_row
+        except Exception:
+            return None
+        if index < 0 or index >= len(self._skills_records):
+            return None
+        return self._skills_records[index]
+
+    def _update_skills_preview(self) -> None:
+        try:
+            preview = self.query_one("#skills-preview", RichLog)
+            preview.clear()
+            record = self._selected_skill()
+            if record is None:
+                return
+            path = Path(record["path"])
+            if path.is_file():
+                preview.write(path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            pass
+
+    def _approve_selected_skill(self) -> None:
+        record = self._selected_skill()
+        if record is None:
+            self._notify("Select a staged skill first.", "warning")
+            return
+        if record.get("status") != "staged":
+            self._notify(f"Only staged skills can be approved (selected: {record.get('status')}).", "warning")
+            return
+        try:
+            request = self._build_inbox_request()
+            max_lines = self._int_field("context-max-lines", "CONTEXT.md line cap", 20)
+            promoted = skills_core.promote_skill(request.domains_path, record["domain"], record["slug"])
+            context_core.sync_domain_context(request.domains_path, promoted["domain"], max_context_lines=max_lines)
+            self._refresh_skills_table()
+            self._refresh_context_tables(update_domain_options=False)
+            self._notify(f"Approved skill {promoted['domain']}/{promoted['slug']} -> active.", "information")
+        except Exception as exc:
+            self._notify(f"Approval failed: {exc}", "error")
+
+    def _reject_selected_skill(self) -> None:
+        record = self._selected_skill()
+        if record is None:
+            self._notify("Select a staged skill first.", "warning")
+            return
+        if record.get("status") != "staged":
+            self._notify(f"Only staged skills can be rejected (selected: {record.get('status')}).", "warning")
+            return
+        try:
+            request = self._build_inbox_request()
+            max_lines = self._int_field("context-max-lines", "CONTEXT.md line cap", 20)
+            rejected = skills_core.reject_skill(
+                request.domains_path, record["domain"], record["slug"], reason="Rejected in TUI review",
+            )
+            context_core.sync_domain_context(request.domains_path, rejected["domain"], max_context_lines=max_lines)
+            self._refresh_skills_table()
+            self._refresh_context_tables(update_domain_options=False)
+            self._notify(f"Rejected skill {rejected['domain']}/{rejected['slug']}.", "information")
+        except Exception as exc:
+            self._notify(f"Rejection failed: {exc}", "error")
+
+    def _open_selected_skill(self) -> None:
+        record = self._selected_skill()
+        if record is None:
+            self._notify("Select a skill first.", "warning")
+            return
+        path = Path(record["path"])
+        if open_path(path):
+            self._notify(f"Opened {path.name}", "information")
+        else:
+            self._notify(f"Could not open {path}", "error")
+
     def _notify(self, message: str, severity: str = "information") -> None:
         try:
             self.notify(message, severity=severity)
@@ -1189,6 +1469,8 @@ class StoryboardTUI(App[None]):
             self._refresh_outputs_table()
             self._refresh_inbox_table(rescan=True, create=False)
             self._refresh_wiki_tables(update_domain_options=True)
+            self._refresh_context_tables(update_domain_options=True)
+            self._refresh_skills_table()
             self._notify("Settings applied; tables refreshed.", "information")
         elif button_id == "inbox-scan":
             self._refresh_inbox_table(rescan=True, create=True)
@@ -1204,16 +1486,37 @@ class StoryboardTUI(App[None]):
             self._notify("Wiki refreshed.", "information")
         elif button_id == "wiki-open":
             self._open_selected_wiki_note()
+        elif button_id == "context-sync":
+            self._sync_context_current()
+        elif button_id == "context-open":
+            self._open_selected_context_doc()
+        elif button_id == "skills-refresh":
+            self._refresh_skills_table()
+            self._notify("Skills refreshed.", "information")
+        elif button_id == "skills-approve":
+            self._approve_selected_skill()
+        elif button_id == "skills-reject":
+            self._reject_selected_skill()
+        elif button_id == "skills-open":
+            self._open_selected_skill()
 
     def on_select_changed(self, event: Select.Changed) -> None:
         if event.select.id == "wiki-domain":
             self._wiki_domain_filter = str(event.value) or "__all__"
             self._refresh_wiki_tables(update_domain_options=False)
+        elif event.select.id == "context-domain":
+            self._context_domain_filter = str(event.value) or "__all__"
+            self._refresh_context_preview()
+        elif event.select.id == "context-doc":
+            self._context_doc_mode = str(event.value) or "context"
+            self._refresh_context_preview()
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         try:
             if event.data_table.id == "wiki-table":
                 self._update_wiki_preview()
+            elif event.data_table.id == "skills-table":
+                self._update_skills_preview()
         except Exception:
             pass
 

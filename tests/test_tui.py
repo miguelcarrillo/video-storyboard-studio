@@ -11,6 +11,7 @@ from unittest import mock
 
 from textual.widgets import Button, DataTable, Input, RichLog, Select, Static, Switch, TabbedContent
 
+from pipeline import context as context_core
 from pipeline import inbox as inbox_core
 from pipeline import service as jobs
 from pipeline import tui
@@ -113,6 +114,7 @@ class StoryboardTuiTests(unittest.IsolatedAsyncioTestCase):
         app.query_one("#work-dir", Input).value = str(hub_root / "work")
         app.query_one("#inbox-default-domain", Input).value = "unclassified"
         app.query_one("#inbox-moc-min-notes", Input).value = "5"
+        app.query_one("#context-max-lines", Input).value = "240"
         app.query_one("#inbox-archive", Switch).value = True
         app.query_one("#inbox-force", Switch).value = False
 
@@ -455,6 +457,157 @@ class StoryboardTuiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(opened.call_count, 1)
                 self.assertTrue(Path(opened.call_args[0][0]).is_file())
             self.assertTrue(Path(generated["path"]).is_file())
+
+    async def test_context_tab_sync_preview_and_open(self):
+        hub_root = self.tmp / "context-hub"
+        store = WikiStore(hub_root / "domains")
+        store.upsert_note(
+            "backend-development", title="Use PostgreSQL", summary="Primary database.",
+            category="Concept", tags=["baseline", "postgres"], sources=["processed/backend-development/db.mp4"],
+        )
+        store.upsert_note(
+            "backend-development", title="Trial Redis Cache", summary="Testing cache.",
+            category="Concept", tags=["experiment", "redis"], sources=["processed/backend-development/cache.png"],
+        )
+        store.upsert_note(
+            "backend-development", title="Reject SQLite", summary="Locks under load.",
+            category="Pitfall", tags=["ruled-out", "sqlite"], sources=["processed/backend-development/sqlite.png"],
+        )
+        store.upsert_note(
+            "backend-development", title="Deploy Service", summary="Deploy steps.",
+            category="Process/Workflow", key_points=["Build", "Push"],
+            tags=["deployment"], sources=["processed/backend-development/deploy.mp4"],
+        )
+        store.upsert_note(
+            "backend-development", title="Deploy Checks", summary="Deploy verification.",
+            category="Instructions", key_points=["Check health"],
+            tags=["deployment"], sources=["processed/backend-development/check.png"],
+        )
+        store.sync("backend-development")
+
+        app = StoryboardTUI()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            self._set_inbox_paths(app, hub_root)
+            app.query_one("#context-max-lines", Input).value = "50"
+            tabs = app.query_one("#tabs", TabbedContent)
+            await pilot.click(tabs.get_tab("tab-context"))
+            await wait_for(lambda: tabs.active == "tab-context", pilot)
+            await pilot.pause(0.1)
+            app._refresh_context_tables(update_domain_options=True)
+            await wait_for(lambda: app.query_one("#context-sync", Button).region.width > 0, pilot)
+            self.assertEqual(app._context_domain_filter, "backend-development")
+            await pilot.click("#context-sync")
+            await wait_for(lambda: (hub_root / "domains" / "backend-development" / "CONTEXT.md").is_file(), pilot)
+            await pilot.pause(0.1)
+
+            context_path = hub_root / "domains" / "backend-development" / "CONTEXT.md"
+            context_text = context_path.read_text(encoding="utf-8")
+            self.assertLessEqual(len(context_text.splitlines()), 50)
+            self.assertIn("Use PostgreSQL", context_text)
+            self.assertIn("Trial Redis Cache", context_text)
+            self.assertIn("Reject SQLite", context_text)
+            self.assertIn("skills/_staging/deployment/SKILL.md", context_text)
+            self.assertTrue((hub_root / "domains" / "backend-development" / "MEMORY.md").is_file())
+            summary_text = str(app.query_one("#context-summary", Static).render())
+            self.assertIn("backend-development", summary_text)
+            self.assertIn("staged 1", summary_text)
+            preview = app.query_one("#context-preview", RichLog)
+            self.assertGreaterEqual(len(preview.lines), 1)
+
+            # Switch preview to MEMORY.md and open it via the OS helper.
+            app.query_one("#context-doc", Select).value = "memory"
+            await pilot.pause(0.1)
+            self.assertEqual(app._context_doc_mode, "memory")
+            self.assertGreaterEqual(len(preview.lines), 1)
+            with mock.patch.object(tui, "open_path", return_value=True) as opened:
+                await pilot.click("#context-open")
+                self.assertEqual(opened.call_count, 1)
+                self.assertEqual(Path(opened.call_args[0][0]).name, "MEMORY.md")
+
+    async def test_skills_tab_review_approve_and_reject(self):
+        hub_root = self.tmp / "skills-hub"
+        store = WikiStore(hub_root / "domains")
+        for title, source in (
+            ("Deploy Service", "processed/a.mp4"),
+            ("Deploy Checks", "processed/b.png"),
+        ):
+            store.upsert_note(
+                "backend-development", title=title, summary="Deploy steps.",
+                category="Instructions", key_points=["Run pipeline"],
+                tags=["deployment"], sources=[source],
+            )
+        for title, source in (
+            ("Debug With Logs", "processed/c.mp4"),
+            ("Debug Reproduction", "processed/d.png"),
+        ):
+            store.upsert_note(
+                "backend-development", title=title, summary="Debug steps.",
+                category="Process/Workflow", key_points=["Read logs"],
+                tags=["debugging"], sources=[source],
+            )
+        store.sync("backend-development")
+        context_core.sync_domain_context(hub_root / "domains", "backend-development")
+
+        app = StoryboardTUI()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            self._set_inbox_paths(app, hub_root)
+            tabs = app.query_one("#tabs", TabbedContent)
+            await pilot.click(tabs.get_tab("tab-skills"))
+            await wait_for(lambda: tabs.active == "tab-skills", pilot)
+            await pilot.pause(0.1)
+            await wait_for(lambda: app.query_one("#skills-refresh", Button).region.width > 0, pilot)
+            await pilot.click("#skills-refresh")
+            await wait_for(lambda: app.query_one("#skills-table", DataTable).row_count == 2, pilot)
+            self.assertEqual({record["status"] for record in app._skills_records}, {"staged"})
+            self.assertIn("2 staged", str(app.query_one("#skills-summary", Static).render()))
+
+            # Preview a staged skill.
+            skills_table = app.query_one("#skills-table", DataTable)
+            deploy_index = next(i for i, r in enumerate(app._skills_records) if r["slug"] == "deployment")
+            skills_table.move_cursor(row=deploy_index)
+            await pilot.pause(0.1)
+            self.assertGreaterEqual(len(app.query_one("#skills-preview", RichLog).lines), 1)
+
+            # Approve deployment -> moves to active skills/.
+            with mock.patch.object(tui, "open_path", return_value=True) as opened:
+                await pilot.click("#skills-approve")
+                await wait_for(
+                    lambda: (hub_root / "domains" / "backend-development" / "skills" / "deployment" / "SKILL.md").is_file(),
+                    pilot,
+                )
+                await pilot.pause(0.1)
+                records = {r["slug"]: r for r in app._skills_records}
+                self.assertEqual(records["deployment"]["status"], "active")
+                self.assertEqual(records["debugging"]["status"], "staged")
+                context_text = (hub_root / "domains" / "backend-development" / "CONTEXT.md").read_text(encoding="utf-8")
+                self.assertIn("skills/deployment/SKILL.md", context_text)
+                self.assertIn("Active Skills", context_text)
+                # Open the selected active SKILL.md.
+                active_index = next(i for i, r in enumerate(app._skills_records) if r["slug"] == "deployment")
+                app.query_one("#skills-table", DataTable).move_cursor(row=active_index)
+                await pilot.pause(0.1)
+                await pilot.click("#skills-open")
+                self.assertEqual(opened.call_count, 1)
+                self.assertEqual(Path(opened.call_args[0][0]).name, "SKILL.md")
+
+                # Reject debugging -> moves to _rejected and is not staged again.
+                debug_index = next(i for i, r in enumerate(app._skills_records) if r["slug"] == "debugging")
+                app.query_one("#skills-table", DataTable).move_cursor(row=debug_index)
+                await pilot.pause(0.1)
+                await pilot.click("#skills-reject")
+                await wait_for(
+                    lambda: (hub_root / "domains" / "backend-development" / "skills" / "_rejected" / "debugging" / "SKILL.md").is_file(),
+                    pilot,
+                )
+                await pilot.pause(0.1)
+                records = {r["slug"]: r for r in app._skills_records}
+                self.assertEqual(records["debugging"]["status"], "rejected")
+                self.assertEqual(records["deployment"]["status"], "active")
+                context_text = (hub_root / "domains" / "backend-development" / "CONTEXT.md").read_text(encoding="utf-8")
+                self.assertNotIn("skills/_staging/debugging/SKILL.md", context_text)
+                self.assertNotIn("skills/_staging/deployment/SKILL.md", context_text)
 
     async def test_persisted_jobs_outputs_and_open_actions(self):
         job_dir = self.work / "_jobs"
