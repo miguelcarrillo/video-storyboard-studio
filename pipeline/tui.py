@@ -2,10 +2,12 @@
 
 A thin local front end over ``pipeline.service`` + ``pipeline.events``:
 - Run/New Job screen for video storyboards, standalone image notes, and image bundles
-- Jobs queue table with active-job progress and cancellation
+- In-app Browse modal with folder navigation and multi-select queueing
+- Destination flow: local output, Knowledge Hub batch, or Knowledge Hub + explicit KB publish/reindex
+- Jobs queue table with active-job progress, cancellation, and manual KB publish
 - Live structured event log
 - Outputs browser (HTML/Markdown) with open-in-default-app action
-- Settings form mirroring the main CLI flags
+- Inbox/Wiki/Context/Skills review tabs and Settings form
 
 No pipeline logic lives here; the TUI only builds requests and launches service jobs.
 """
@@ -19,13 +21,15 @@ import threading
 import time
 import webbrowser
 from collections import deque
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
 
 from rich.markup import escape as escape_markup
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
     DataTable,
@@ -44,6 +48,7 @@ from textual.widgets import (
 
 from pipeline import context as context_core
 from pipeline import inbox as inbox_core
+from pipeline import kb_publish as kb_core
 from pipeline import service as jobs
 from pipeline import skills as skills_core
 from pipeline.config import (
@@ -55,7 +60,9 @@ from pipeline.config import (
     PipelineConfig,
 )
 from pipeline.errors import PipelineCancelled
-from pipeline.wiki import WikiStore
+from pipeline.images import IMAGE_EXTS
+from pipeline.video import VIDEO_EXTS
+from pipeline.wiki import WikiStore, normalize_domain
 
 JOB_TYPE_OPTIONS = [
     ("Video storyboard (.mp4)", "video"),
@@ -67,12 +74,36 @@ JOB_KIND_LABELS = {
     "image": "Image note",
     "bundle": "Image bundle",
     "inbox": "Inbox processor",
+    "hub": "Knowledge Hub",
+    "kb_publish": "KB publish",
 }
 SERVICE_KIND_TO_JOB_TYPE = {
     "video_storyboard": "video",
     "image_note": "image",
     "image_bundle": "bundle",
 }
+DESTINATION_OPTIONS = [
+    ("Local output only", "local"),
+    ("Knowledge Hub", "hub"),
+    ("Knowledge Hub + KB", "kb"),
+]
+RUN_DOMAIN_AUTO = "__auto__"
+KB_AUTO_SUBDIR = kb_core.AUTO_SUBDIR
+
+
+def _default_kb_root() -> str:
+    return os.environ.get("KB_ROOT", str(Path.home() / "kb"))
+
+
+@dataclass
+class HubBatchRequest:
+    """TUI batch request: process explicit paths into the hub, optionally publish."""
+
+    inbox_request: inbox_core.InboxRequest
+    items: list[dict[str, Any]]
+    publish: bool = False
+    reindex: bool = True
+    kb_root: Path = field(default_factory=lambda: Path(_default_kb_root()))
 
 
 def open_path(path: Path) -> bool:
@@ -95,6 +126,277 @@ def open_path(path: Path) -> bool:
             return False
 
 
+class FileBrowserScreen(ModalScreen[list[Path] | None]):
+    """In-app folder/file browser with multi-select for the Run tab."""
+
+    CSS = """
+    FileBrowserScreen { align: center middle; }
+    #browser-dialog {
+        width: 92%;
+        height: 85%;
+        border: round $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+    #browser-path-row, #browser-nav-row, #browser-action-row { height: auto; margin: 0 0 1 0; }
+    #browser-path-input { width: 1fr; margin-right: 1; }
+    #browser-table { height: 1fr; }
+    #browser-status { height: auto; margin: 1 0 0 0; color: $text-muted; }
+    """
+    BINDINGS = [
+        ("escape", "cancel", "Cancel"),
+        ("space", "toggle_current", "Select"),
+        ("enter", "activate_current", "Open/Toggle"),
+    ]
+
+    def __init__(self, start_dir: Path, job_type: str = "video") -> None:
+        super().__init__()
+        self.job_type = job_type if job_type in ("video", "image", "bundle") else "video"
+        candidate = Path(start_dir).expanduser()
+        try:
+            if candidate.is_file():
+                candidate = candidate.parent
+            candidate = candidate.resolve()
+        except OSError:
+            candidate = Path.cwd()
+        if not candidate.is_dir():
+            candidate = Path.cwd()
+        self.initial_dir = candidate
+        self.current_dir = candidate
+        self.selected: set[Path] = set()
+        self._entries: list[dict[str, Any]] = []
+
+    def compose(self) -> ComposeResult:
+        title = {
+            "video": "Select video file(s)",
+            "image": "Select image file(s)",
+            "bundle": "Select image bundle folder(s)",
+        }.get(self.job_type, "Select input")
+        with Vertical(id="browser-dialog"):
+            yield Label(title, classes="section-title")
+            with Horizontal(id="browser-path-row"):
+                yield Input(value=str(self.current_dir), id="browser-path-input")
+                yield Button("Go", id="browser-go")
+            with Horizontal(id="browser-nav-row"):
+                yield Button("Up", id="browser-up")
+                yield Button("Home", id="browser-home")
+                yield Button("Refresh", id="browser-refresh")
+            yield DataTable(id="browser-table", cursor_type="row", zebra_stripes=True)
+            yield Static("", id="browser-status")
+            with Horizontal(id="browser-action-row"):
+                yield Button("Open / Toggle", id="browser-activate")
+                yield Button("Select All", id="browser-select-all")
+                yield Button("Clear", id="browser-clear")
+                if self.job_type == "bundle":
+                    yield Button("Use Current Folder", id="browser-current")
+                yield Button("Add Selected to Queue", id="browser-queue", variant="primary", disabled=True)
+                yield Button("Cancel", id="browser-cancel")
+
+    def on_mount(self) -> None:
+        table = self.query_one("#browser-table", DataTable)
+        table.add_columns("Selected", "Name", "Type", "Size")
+        self._load_dir(self.current_dir)
+
+    def _load_dir(self, path: Path) -> None:
+        target = Path(path).expanduser()
+        if target.is_file():
+            target = target.parent
+        try:
+            target = target.resolve()
+        except OSError:
+            target = Path.cwd()
+        if not target.is_dir():
+            self._set_status(f"Folder not found: {target}")
+            return
+        self.current_dir = target
+        try:
+            self.query_one("#browser-path-input", Input).value = str(target)
+        except Exception:
+            pass
+        dirs: list[Path] = []
+        files: list[Path] = []
+        try:
+            children = list(target.iterdir())
+        except OSError as exc:
+            self._entries = []
+            self._render_entries()
+            self._set_status(f"Cannot open folder: {exc}")
+            return
+        allowed = VIDEO_EXTS if self.job_type == "video" else IMAGE_EXTS if self.job_type == "image" else set()
+        for child in children:
+            if child.name.startswith("."):
+                continue
+            try:
+                if child.is_dir():
+                    dirs.append(child)
+                elif self.job_type in ("video", "image") and child.is_file() and child.suffix.lower() in allowed:
+                    files.append(child)
+            except OSError:
+                continue
+        dirs.sort(key=lambda p: p.name.casefold())
+        files.sort(key=lambda p: p.name.casefold())
+        entries: list[dict[str, Any]] = []
+        for child in [*dirs, *files]:
+            try:
+                resolved = child.resolve()
+            except OSError:
+                resolved = child
+            is_dir = child.is_dir()
+            if is_dir:
+                type_label = "Folder"
+                size = ""
+                display_name = child.name + "/"
+            else:
+                type_label = "Video" if self.job_type == "video" else "Image"
+                try:
+                    size = f"{child.stat().st_size / 1024:.1f} KB"
+                except OSError:
+                    size = ""
+                display_name = child.name
+            entries.append({
+                "path": resolved,
+                "name": child.name,
+                "display_name": display_name,
+                "is_dir": is_dir,
+                "type_label": type_label,
+                "size": size,
+            })
+        self._entries = entries
+        self._render_entries()
+        self._set_status(
+            f"{len(entries)} item(s) in {target} · {len(self.selected)} selected"
+            + (f" · filter: {self.job_type}" if self.job_type != "bundle" else " · folders only")
+        )
+
+    def _render_entries(self, cursor_row: int | None = None) -> None:
+        try:
+            table = self.query_one("#browser-table", DataTable)
+        except Exception:
+            return
+        previous = cursor_row if cursor_row is not None else table.cursor_row
+        table.clear(columns=False)
+        for entry in self._entries:
+            marked = "[x]" if entry["path"] in self.selected else "[ ]"
+            table.add_row(
+                marked,
+                entry["display_name"],
+                entry["type_label"],
+                entry["size"],
+                key=str(entry["path"]),
+            )
+        if self._entries:
+            try:
+                target = min(max(int(previous), 0), len(self._entries) - 1)
+                table.move_cursor(row=target)
+            except Exception:
+                pass
+        self._update_queue_button()
+
+    def _set_status(self, text: str) -> None:
+        try:
+            self.query_one("#browser-status", Static).update(text)
+        except Exception:
+            pass
+
+    def _update_queue_button(self) -> None:
+        try:
+            button = self.query_one("#browser-queue", Button)
+            count = len(self.selected)
+            button.label = f"Add Selected ({count}) to Queue"
+            button.disabled = count == 0
+        except Exception:
+            pass
+
+    def _current_entry(self) -> dict[str, Any] | None:
+        try:
+            table = self.query_one("#browser-table", DataTable)
+            index = table.cursor_row
+        except Exception:
+            return None
+        if index is None or index < 0 or index >= len(self._entries):
+            return None
+        return self._entries[index]
+
+    def _toggle_entry(self, entry: dict[str, Any] | None) -> None:
+        if entry is None:
+            return
+        if entry["is_dir"] and self.job_type != "bundle":
+            return
+        path = Path(entry["path"])
+        if path in self.selected:
+            self.selected.remove(path)
+        else:
+            self.selected.add(path)
+        self._render_entries()
+        self._set_status(
+            f"{len(self.selected)} selected · filters: {self.job_type}"
+        )
+
+    def _activate_current(self) -> None:
+        entry = self._current_entry()
+        if entry is None:
+            return
+        if entry["is_dir"]:
+            self._load_dir(Path(entry["path"]))
+        else:
+            self._toggle_entry(entry)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def action_toggle_current(self) -> None:
+        self._toggle_entry(self._current_entry())
+
+    def action_activate_current(self) -> None:
+        self._activate_current()
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        try:
+            event.stop()
+        except Exception:
+            pass
+        self._activate_current()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "browser-path-input":
+            self._load_dir(Path(event.value).expanduser())
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        button_id = event.button.id
+        if button_id == "browser-go":
+            self._load_dir(Path(self.query_one("#browser-path-input", Input).value or "."))
+        elif button_id == "browser-up":
+            self._load_dir(self.current_dir.parent)
+        elif button_id == "browser-home":
+            self._load_dir(Path.home())
+        elif button_id == "browser-refresh":
+            self._load_dir(self.current_dir)
+        elif button_id == "browser-activate":
+            self._activate_current()
+        elif button_id == "browser-select-all":
+            selectable = [
+                entry for entry in self._entries
+                if (entry["is_dir"] and self.job_type == "bundle") or (not entry["is_dir"] and self.job_type in ("video", "image"))
+            ]
+            for entry in selectable:
+                self.selected.add(entry["path"])
+            self._render_entries()
+            self._set_status(f"{len(self.selected)} selected")
+        elif button_id == "browser-clear":
+            self.selected.clear()
+            self._render_entries()
+            self._set_status(f"0 selected")
+        elif button_id == "browser-current" and self.job_type == "bundle":
+            self.selected = {self.current_dir.resolve()}
+            self._render_entries()
+            self._set_status(f"Selected folder: {self.current_dir}")
+        elif button_id == "browser-queue":
+            if self.selected:
+                self.dismiss(sorted(self.selected, key=lambda p: str(p).casefold()))
+        elif button_id == "browser-cancel":
+            self.dismiss(None)
+
+
 class StoryboardTUI(App[None]):
     """Textual TUI v0.1."""
 
@@ -112,6 +414,7 @@ class StoryboardTUI(App[None]):
     .button-row { height: auto; margin: 1 0; }
     #run-message { margin: 1 0 0 0; height: auto; }
     #run-queue-status { margin: 1 0 0 0; height: auto; color: $text-muted; }
+    #run-destination-hint { margin: 1 0 0 0; height: auto; color: $text-muted; }
     #active-progress { margin: 1 0 0 0; }
     #active-status { margin: 0 0 1 0; height: auto; }
     #jobs-table { height: 1fr; }
@@ -178,8 +481,24 @@ class StoryboardTUI(App[None]):
                         Input(placeholder=r"C:\path\to\video.mp4  or  C:\path\to\screenshots\topic", id="input-path"),
                     )
                     with Horizontal(classes="button-row"):
+                        yield Button("Browse…", id="browse-input")
                         yield Button("Add to Queue", id="add-queue", variant="primary")
                         yield Button("Clear Input", id="clear-input")
+                    yield Label("Destination", classes="section-title")
+                    yield from self._labelled(
+                        "Where should the result go?",
+                        Select(DESTINATION_OPTIONS, value="local", allow_blank=False, id="run-destination"),
+                    )
+                    yield from self._labelled(
+                        "Hub domain (existing or auto-route)",
+                        Select([("Auto / default fallback", RUN_DOMAIN_AUTO)], value=RUN_DOMAIN_AUTO, allow_blank=False, id="run-domain"),
+                    )
+                    yield from self._labelled(
+                        "Or new domain (optional; overrides selector above)",
+                        Input(placeholder="e.g. backend-development", id="run-domain-custom"),
+                    )
+                    yield from self._labelled("Publish to KB when done", Switch(value=True, id="run-publish"))
+                    yield Static("", id="run-destination-hint")
                     yield Static("", id="run-message")
                     yield Static("Queue: idle", id="run-queue-status")
                     yield Static(
@@ -194,6 +513,7 @@ class StoryboardTUI(App[None]):
                 with Horizontal(classes="button-row"):
                     yield Button("Cancel Active Job", id="cancel-job", variant="error", disabled=True)
                     yield Button("Open Selected Output", id="open-job-output")
+                    yield Button("Publish Selected to KB", id="publish-job-kb")
                     yield Button("Refresh Jobs", id="refresh-jobs")
             with TabPane("Events", id="tab-events"):
                 yield RichLog(id="event-log", markup=True, wrap=True, highlight=False, max_lines=3000)
@@ -280,6 +600,10 @@ class StoryboardTUI(App[None]):
                     yield from self._labelled("Force re-process unchanged items", Switch(value=False, id="inbox-force"))
                     yield from self._labelled("CONTEXT.md line cap", Input(value="240", id="context-max-lines"))
 
+                    yield Label("Knowledge Base (KB publish)", classes="section-title")
+                    yield from self._labelled("KB vault root (contains markdown/ and library/)", Input(value=_default_kb_root(), id="kb-root"))
+                    yield from self._labelled("Reindex vault after publishing", Switch(value=True, id="kb-reindex"))
+
                     yield Label("Video Settings", classes="section-title")
                     yield from self._labelled("Whisper model", Input(value=defaults.whisper_model, id="whisper-model"))
                     yield from self._labelled(
@@ -323,6 +647,8 @@ class StoryboardTUI(App[None]):
         self._refresh_wiki_tables(update_domain_options=True)
         self._refresh_context_tables(update_domain_options=True)
         self._refresh_skills_table()
+        self._refresh_run_domain_options()
+        self._update_destination_controls()
         self._update_queue_message()
 
     def on_unmount(self) -> None:
@@ -368,6 +694,147 @@ class StoryboardTUI(App[None]):
             raise ValueError(f"{label} not found: {path}")
         return path.read_text(encoding="utf-8")
 
+    # ---------- Run destination / hub helpers ----------
+
+    def _hub_domains_dir(self) -> Path:
+        hub_root = Path(self._value("hub-root") or ".").expanduser()
+        domains = Path(self._value("domains-dir") or "domains").expanduser()
+        return domains if domains.is_absolute() else hub_root / domains
+
+    def _refresh_run_domain_options(self) -> None:
+        try:
+            select = self.query_one("#run-domain", Select)
+        except Exception:
+            return
+        current = str(select.value) if select.value is not None else RUN_DOMAIN_AUTO
+        domains = self._discover_context_domains(self._hub_domains_dir())
+        options = [("Auto / default fallback", RUN_DOMAIN_AUTO)] + [(domain, domain) for domain in domains]
+        try:
+            select.set_options(options)
+            values = {value for _, value in options}
+            select.value = current if current in values else RUN_DOMAIN_AUTO
+        except Exception:
+            pass
+
+    def _update_destination_controls(self) -> None:
+        try:
+            destination = self._select_value("run-destination") or "local"
+        except Exception:
+            destination = "local"
+        hub = destination in ("hub", "kb")
+        for widget_id in ("run-domain", "run-domain-custom"):
+            try:
+                self.query_one(f"#{widget_id}").disabled = not hub
+            except Exception:
+                pass
+        try:
+            self.query_one("#run-publish", Switch).disabled = destination != "kb"
+        except Exception:
+            pass
+        if destination == "local":
+            hint = "Local output: writes HTML/Markdown into the Output directory only."
+        elif destination == "hub":
+            hint = "Knowledge Hub: processes selected inputs into hub domains/<domain> (no KB write; publish manually from Jobs)."
+        else:
+            hint = "Knowledge Hub + KB: processes selected inputs into the hub, then publishes those domains to the KB."
+        try:
+            self.query_one("#run-destination-hint", Static).update(hint)
+        except Exception:
+            pass
+
+    def _selected_run_domain(self) -> str | None:
+        custom = self._value("run-domain-custom")
+        if custom:
+            normalized = normalize_domain(custom)
+            return normalized or "unclassified"
+        selected = self._select_value("run-domain")
+        if not selected or selected == RUN_DOMAIN_AUTO:
+            return None
+        return normalize_domain(selected) or None
+
+    def _validate_run_path(self, path: Path, job_type: str) -> Path:
+        target = Path(path).expanduser()
+        if job_type == "video":
+            if not target.is_file():
+                raise ValueError(f"Video file not found: {target}")
+            if target.suffix.lower() not in VIDEO_EXTS:
+                raise ValueError(f"Unsupported video file type: {target}")
+        elif job_type == "image":
+            if not target.is_file():
+                raise ValueError(f"Image file not found: {target}")
+            if target.suffix.lower() not in IMAGE_EXTS:
+                raise ValueError(f"Unsupported image file type: {target}")
+        elif job_type == "bundle":
+            if not target.is_dir():
+                raise ValueError(f"Bundle folder not found: {target}")
+        else:
+            raise ValueError(f"Unknown job type: {job_type!r}")
+        return target
+
+    def _hub_item_for_path(self, path: Path, domain: str | None) -> dict[str, Any]:
+        target = Path(path).expanduser()
+        try:
+            resolved = target.resolve()
+        except OSError:
+            resolved = target
+        if resolved.is_dir():
+            kind = "bundle"
+        elif resolved.is_file():
+            suffix = resolved.suffix.lower()
+            if suffix in VIDEO_EXTS:
+                kind = "video"
+            elif suffix in IMAGE_EXTS:
+                kind = "image"
+            else:
+                raise ValueError(f"Unsupported input type: {resolved}")
+        else:
+            raise ValueError(f"Input not found: {resolved}")
+        try:
+            key = resolved.relative_to(Path.cwd().resolve()).as_posix()
+        except (ValueError, OSError):
+            key = resolved.as_posix()
+        return {
+            "key": key,
+            "relative_path": resolved.name,
+            "path": resolved,
+            "kind": kind,
+            "explicit_domain": domain,
+            "name": resolved.name,
+        }
+
+    def _validate_kb_root(self, kb_root: Path) -> Path:
+        kb_root = Path(kb_root).expanduser()
+        if not kb_root.is_dir():
+            raise ValueError(f"KB vault root does not exist: {kb_root}")
+        if not (kb_root / "markdown").is_dir() or not (kb_root / "library").is_dir():
+            raise ValueError(f"KB vault root must contain markdown/ and library/: {kb_root}")
+        return kb_root
+
+    def _open_file_browser(self) -> None:
+        job_type = self._select_value("job-type")
+        raw = self._value("input-path")
+        start = Path.cwd()
+        if raw:
+            candidate = Path(raw).expanduser()
+            if candidate.is_file():
+                candidate = candidate.parent
+            if candidate.is_dir():
+                start = candidate
+        elif Path("videos").is_dir():
+            start = Path("videos")
+
+        def on_selection(paths: list[Path] | None) -> None:
+            if not paths:
+                return
+            try:
+                input_widget = self.query_one("#input-path", Input)
+                input_widget.value = str(paths[0] if len(paths) == 1 else paths[0].parent)
+            except Exception:
+                pass
+            self._enqueue_selected_paths(paths, job_type)
+
+        self.push_screen(FileBrowserScreen(start, job_type), on_selection)
+
     def _pipeline_config_from_form(self) -> PipelineConfig:
         raw_input = self._value("input-path")
         input_path = Path(raw_input).expanduser() if raw_input else Path(".")
@@ -401,12 +868,16 @@ class StoryboardTUI(App[None]):
         config.validate()
         return config
 
-    def _build_request_from_form(self) -> tuple[str, Any, str, str]:
+    def _build_request_from_form(self, input_path_override: Path | None = None) -> tuple[str, Any, str, str]:
         job_type = self._select_value("job-type")
-        raw_input = self._value("input-path")
-        if not raw_input:
-            raise ValueError("Input path is required.")
-        input_path = Path(raw_input).expanduser()
+        if input_path_override is not None:
+            input_path = Path(input_path_override).expanduser()
+            raw_input = str(input_path)
+        else:
+            raw_input = self._value("input-path")
+            if not raw_input:
+                raise ValueError("Input path is required.")
+            input_path = Path(raw_input).expanduser()
         config = self._pipeline_config_from_form()
 
         if job_type == "video":
@@ -562,14 +1033,9 @@ class StoryboardTUI(App[None]):
         except Exception:
             return None
 
-    def _enqueue_form_job(self) -> None:
-        try:
-            job_type, request, source_display, stem = self._build_request_from_form()
-        except Exception as exc:
-            self._set_run_message(f"Error: {exc}")
-            return
-        job_id = jobs.new_job_id(stem)
-        self._jobs[job_id] = {
+    @staticmethod
+    def _job_row_template(job_id: str, job_type: str, source_display: str) -> dict[str, Any]:
+        return {
             "job_id": job_id,
             "job_type": job_type,
             "kind": JOB_KIND_LABELS.get(job_type, job_type),
@@ -583,14 +1049,166 @@ class StoryboardTUI(App[None]):
             "_bundle_kept": 0,
             "_bundle_done": 0,
         }
+
+    def _enqueue_local_jobs(self, built: list[tuple[str, Any, str, str]]) -> list[str]:
+        if not built:
+            return []
+        job_ids: list[str] = []
+        queued: list[tuple[str, str, Any]] = []
+        for job_type, request, source_display, stem in built:
+            job_id = jobs.new_job_id(stem)
+            self._jobs[job_id] = self._job_row_template(job_id, job_type, source_display)
+            job_ids.append(job_id)
+            queued.append((job_id, job_type, request))
         self._refresh_jobs_table()
         with self._queue_lock:
-            self._queue.append((job_id, job_type, request))
+            self._queue.extend(queued)
             start_worker = not self._worker_alive
             if start_worker:
                 self._worker_alive = True
         self._update_queue_message()
-        self._set_run_message(f"Queued {job_id} ({JOB_KIND_LABELS.get(job_type, job_type)}): {source_display}")
+        if len(built) == 1:
+            job_type, _request, source_display, _stem = built[0]
+            message = f"Queued {job_ids[0]} ({JOB_KIND_LABELS.get(job_type, job_type)}): {source_display}"
+        else:
+            message = f"Queued {len(job_ids)} job(s): {', '.join(str(part[2]) for part in built)}"
+        self._set_run_message(message)
+        if start_worker:
+            thread = threading.Thread(target=self._queue_worker, name="storyboard-tui-worker", daemon=True)
+            self._worker_thread = thread
+            thread.start()
+        return job_ids
+
+    def _enqueue_form_job(self) -> None:
+        try:
+            raw_input = self._value("input-path")
+            if not raw_input:
+                raise ValueError("Input path is required.")
+            input_path = Path(raw_input).expanduser()
+            destination = self._select_value("run-destination") or "local"
+            if destination in ("hub", "kb"):
+                job_type = self._select_value("job-type")
+                self._validate_run_path(input_path, job_type)
+                self._enqueue_hub_batch([input_path])
+                return
+            built = [self._build_request_from_form()]
+            self._enqueue_local_jobs(built)
+        except Exception as exc:
+            self._set_run_message(f"Error: {exc}")
+
+    def _enqueue_selected_paths(self, paths: list[Path], job_type: str | None = None) -> None:
+        try:
+            if not paths:
+                raise ValueError("No inputs selected.")
+            destination = self._select_value("run-destination") or "local"
+            if destination in ("hub", "kb"):
+                self._enqueue_hub_batch(paths)
+                return
+            selected_type = job_type or self._select_value("job-type")
+            built: list[tuple[str, Any, str, str]] = []
+            for path in paths:
+                self._validate_run_path(path, selected_type)
+                built.append(self._build_request_from_form(input_path_override=path))
+            self._enqueue_local_jobs(built)
+        except Exception as exc:
+            self._set_run_message(f"Error: {exc}")
+
+    def _enqueue_hub_batch(self, paths: list[Path]) -> None:
+        if not paths:
+            raise ValueError("No inputs selected.")
+        base_request = self._build_inbox_request()
+        request = replace(base_request, archive=False, dry_run=False, quiet=True)
+        domain = self._selected_run_domain()
+        items = [self._hub_item_for_path(path, domain) for path in paths]
+        destination = self._select_value("run-destination") or "hub"
+        publish = destination == "kb" and self._switch("run-publish")
+        kb_root = Path(self._value("kb-root") or _default_kb_root()).expanduser()
+        if publish:
+            kb_root = self._validate_kb_root(kb_root)
+        reindex = self._switch("kb-reindex") if publish else False
+        job_id = jobs.new_job_id("hub")
+        kind = "Knowledge Hub + KB" if publish else "Knowledge Hub"
+        source_display = f"{len(items)} item(s) -> {domain or 'auto'}"
+        row = self._job_row_template(job_id, "hub", source_display)
+        row["kind"] = kind
+        row["_publish_kb"] = publish
+        row["_hub_meta"] = {
+            "root": str(request.root),
+            "domains_dir": str(request.domains_dir),
+            "domains": [domain] if domain else [],
+            "kb_root": str(kb_root),
+            "reindex": reindex,
+            "publish": publish,
+        }
+        self._jobs[job_id] = row
+        batch_request = HubBatchRequest(
+            inbox_request=request,
+            items=items,
+            publish=publish,
+            reindex=reindex,
+            kb_root=kb_root,
+        )
+        self._refresh_jobs_table()
+        with self._queue_lock:
+            self._queue.append((job_id, "hub", batch_request))
+            start_worker = not self._worker_alive
+            if start_worker:
+                self._worker_alive = True
+        self._update_queue_message()
+        note = ""
+        if publish:
+            note = " — publish to KB" + (" + reindex" if reindex else "")
+        self._set_run_message(f"Queued {job_id} ({kind}): {source_display}{note}")
+        if start_worker:
+            thread = threading.Thread(target=self._queue_worker, name="storyboard-tui-worker", daemon=True)
+            self._worker_thread = thread
+            thread.start()
+
+    def _enqueue_kb_publish_for_job(self) -> None:
+        row = self._selected_job_row()
+        if row is None:
+            self._notify("Select a completed Knowledge Hub job first.", "warning")
+            return
+        if row.get("job_type") != "hub":
+            self._notify("Select a completed Knowledge Hub job (not a local or KB-publish job).", "warning")
+            return
+        meta = row.get("_hub_meta") if isinstance(row.get("_hub_meta"), dict) else {}
+        domains = [str(domain) for domain in (meta.get("domains") or []) if str(domain)]
+        if not domains:
+            self._notify("No completed hub domain is recorded for this job yet.", "warning")
+            return
+        if row.get("status") not in ("completed", "failed"):
+            self._notify("Wait for the hub job to finish before publishing.", "warning")
+            return
+        try:
+            kb_root = self._validate_kb_root(Path(self._value("kb-root") or _default_kb_root()).expanduser())
+            root = Path(str(meta.get("root") or ".")).expanduser()
+            domains_dir = Path(str(meta.get("domains_dir") or "domains")).expanduser()
+            reindex = self._switch("kb-reindex")
+            request = kb_core.KbPublishRequest(
+                root=root,
+                domains_dir=domains_dir,
+                kb_root=kb_root,
+                domains=domains,
+                reindex=reindex,
+                quiet=True,
+            )
+        except Exception as exc:
+            self._notify(f"Publish setup failed: {exc}", "error")
+            return
+        job_id = jobs.new_job_id("kb-publish")
+        source_display = f"{', '.join(domains)} -> {kb_root}"
+        new_row = self._job_row_template(job_id, "kb_publish", source_display)
+        self._jobs[job_id] = new_row
+        self._refresh_jobs_table()
+        with self._queue_lock:
+            self._queue.append((job_id, "kb_publish", request))
+            start_worker = not self._worker_alive
+            if start_worker:
+                self._worker_alive = True
+        self._update_queue_message()
+        self._set_run_message(f"Queued {job_id} (KB publish): {source_display}" + (" + reindex" if reindex else ""))
+        self._notify(f"Queued KB publish for {', '.join(domains)}.", "information")
         if start_worker:
             thread = threading.Thread(target=self._queue_worker, name="storyboard-tui-worker", daemon=True)
             self._worker_thread = thread
@@ -622,6 +1240,8 @@ class StoryboardTUI(App[None]):
             self._call_ui(self._on_job_event, job_id, event)
 
         try:
+            output: str | None = None
+            metadata: dict[str, Any] | None = None
             if job_type == "video":
                 result = jobs.run_job(
                     request, job_id=job_id, emit=on_event, cancel_event=cancel_event,
@@ -637,17 +1257,70 @@ class StoryboardTUI(App[None]):
                     request, job_id=job_id, emit=on_event, cancel_event=cancel_event,
                     events_jsonl=False, quiet=True,
                 )
+            elif job_type == "hub":
+                inbox_request = request.inbox_request
+                summary = inbox_core.process_inbox(
+                    inbox_request,
+                    items=request.items,
+                    emit=on_event,
+                    cancel_event=cancel_event,
+                )
+                domains = sorted({
+                    str(item.get("domain") or "")
+                    for item in (summary.get("items") or [])
+                    if item.get("domain")
+                } | {
+                    str(domain)
+                    for domain in (summary.get("domains") or {}).keys()
+                    if str(domain)
+                })
+                metadata = {"domains": domains}
+                if request.publish and domains:
+                    publish_request = kb_core.KbPublishRequest(
+                        root=inbox_request.root,
+                        domains_dir=inbox_request.domains_dir,
+                        kb_root=request.kb_root,
+                        domains=domains,
+                        reindex=request.reindex,
+                        quiet=True,
+                    )
+                    kb_summary = kb_core.publish_kb(publish_request, emit=on_event)
+                    metadata["publish_summary"] = kb_summary
+                    warnings: list[str] = []
+                    if kb_summary.get("errors"):
+                        warnings.append(f"{len(kb_summary['errors'])} publish error(s)")
+                    if kb_summary.get("conflicts"):
+                        warnings.append(f"{len(kb_summary['conflicts'])} conflict(s)")
+                    metadata["publish_warnings"] = warnings
+                    output = str(Path(str(kb_summary.get("kb_root") or request.kb_root)) / KB_AUTO_SUBDIR)
+                elif request.publish:
+                    metadata["publish_warnings"] = ["No completed hub items to publish."]
+                    output = str(summary.get("output_path") or inbox_request.domains_path)
+                else:
+                    output = str(summary.get("output_path") or inbox_request.domains_path)
+                result = {"output_path": output}
+            elif job_type == "kb_publish":
+                kb_summary = kb_core.publish_kb(request, emit=on_event)
+                warnings = []
+                if kb_summary.get("errors"):
+                    warnings.append(f"{len(kb_summary['errors'])} publish error(s)")
+                if kb_summary.get("conflicts"):
+                    warnings.append(f"{len(kb_summary['conflicts'])} conflict(s)")
+                metadata = {"publish_summary": kb_summary, "publish_warnings": warnings}
+                output = str(Path(str(kb_summary.get("kb_root") or request.kb_path)) / KB_AUTO_SUBDIR)
+                result = {"output_path": output}
             else:
                 result = inbox_core.process_inbox(
                     request, emit=on_event, cancel_event=cancel_event,
                 )
         except PipelineCancelled as exc:
-            self._call_ui(self._job_finished, job_id, "cancelled", None, str(exc) or "Cancelled")
+            self._call_ui(self._job_finished, job_id, "cancelled", None, str(exc) or "Cancelled", metadata)
         except Exception as exc:
-            self._call_ui(self._job_finished, job_id, "failed", None, str(exc))
+            self._call_ui(self._job_finished, job_id, "failed", None, str(exc), metadata)
         else:
-            output = result.get("md_path") or result.get("html_path") or result.get("output_path")
-            self._call_ui(self._job_finished, job_id, "completed", output, None)
+            if output is None:
+                output = result.get("md_path") or result.get("html_path") or result.get("output_path")
+            self._call_ui(self._job_finished, job_id, "completed", output, None, metadata)
         finally:
             self._call_ui(self._clear_active_cancel)
 
@@ -697,7 +1370,14 @@ class StoryboardTUI(App[None]):
             pass
         self._update_queue_message()
 
-    def _job_finished(self, job_id: str, status: str, output: str | None, error: str | None) -> None:
+    def _job_finished(
+        self,
+        job_id: str,
+        status: str,
+        output: str | None,
+        error: str | None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
         row = self._jobs.get(job_id)
         if row is not None:
             row["status"] = status
@@ -707,20 +1387,37 @@ class StoryboardTUI(App[None]):
                 row["error"] = str(error)
             if status == "completed":
                 row["progress"] = 100
+            if metadata:
+                existing_meta = row.get("_hub_meta") if isinstance(row.get("_hub_meta"), dict) else {}
+                row["_hub_meta"] = {**existing_meta, **metadata}
         self._refresh_jobs_table()
         self._update_queue_message()
-        if row is not None and row.get("job_type") == "inbox":
+        job_type = row.get("job_type") if row is not None else None
+        if job_type == "inbox":
             if status == "completed":
                 self._set_inbox_message(f"Inbox pass completed. Wiki: {row.get('output') or ''}")
-                self._refresh_inbox_table(rescan=True, create=False)
-                self._refresh_wiki_tables(update_domain_options=True)
-                self._refresh_context_tables(update_domain_options=True)
-                self._refresh_skills_table()
             else:
                 self._set_inbox_message(f"Inbox pass {status}" + (f": {error}" if error else ""))
+        if job_type in ("inbox", "hub", "kb_publish") and status in ("completed", "failed"):
+            self._refresh_inbox_table(rescan=True, create=False)
+            self._refresh_wiki_tables(update_domain_options=True)
+            self._refresh_context_tables(update_domain_options=True)
+            self._refresh_skills_table()
+            self._refresh_run_domain_options()
+        if job_type in ("hub", "kb_publish") and row is not None:
+            detail = str(output or error or "")
+            meta = row.get("_hub_meta") if isinstance(row.get("_hub_meta"), dict) else {}
+            warnings = meta.get("publish_warnings") if isinstance(meta.get("publish_warnings"), list) else []
+            if warnings:
+                detail = (detail + " | " if detail else "") + "; ".join(str(item) for item in warnings)
+            self._set_run_message(f"{job_id} {status}" + (f": {detail}" if detail else ""))
+            self._notify(
+                f"{job_id} {status}" + (f": {detail}" if detail else ""),
+                "information" if status == "completed" else "error",
+            )
         if status == "completed":
             self._refresh_outputs_table()
-        else:
+        elif job_type not in ("hub", "kb_publish"):
             self._set_run_message(f"Job {job_id} {status}" + (f": {error}" if error else ""))
 
     @staticmethod
@@ -748,9 +1445,65 @@ class StoryboardTUI(App[None]):
         return int(row["progress"])
 
     @staticmethod
+    def _progress_for_hub_event(row: dict[str, Any], event: dict[str, Any]) -> int:
+        name = str(event.get("event") or "")
+        progress = int(row.get("progress") or 0)
+        publish = bool(row.get("_publish_kb"))
+        if name == "inbox_scan_completed":
+            row["_inbox_total"] = int(event.get("count") or 0)
+            row["_inbox_done"] = 0
+            progress = max(progress, 3)
+        elif name in ("inbox_item_completed", "inbox_item_failed", "inbox_item_skipped", "inbox_item_planned"):
+            total = int(row.get("_inbox_total") or 0)
+            done = int(row.get("_inbox_done") or 0) + 1
+            row["_inbox_done"] = done
+            cap = 70 if publish else 95
+            if total > 0:
+                progress = max(progress, min(cap, round(3 + (cap - 3) * done / total)))
+            else:
+                progress = max(progress, min(cap, 3 + done * 5))
+        elif name == "wiki_synced":
+            progress = max(progress, 68 if publish else 95)
+        elif name == "inbox_run_completed":
+            progress = max(progress, 72 if publish else 97)
+        elif name == "kb_publish_started":
+            progress = max(progress, 76)
+        elif name in ("kb_note_published", "kb_storyboard_copied", "kb_note_unchanged", "kb_storyboard_unchanged", "kb_note_conflict"):
+            progress = max(progress, 82)
+        elif name == "kb_reindex_started":
+            progress = max(progress, 90)
+        elif name in ("kb_reindex_completed", "kb_reindex_failed", "kb_reindex_skipped"):
+            progress = max(progress, 95)
+        elif name == "kb_publish_completed":
+            progress = max(progress, 98)
+        row["progress"] = min(100, progress)
+        return int(row["progress"])
+
+    @staticmethod
+    def _progress_for_kb_publish_event(row: dict[str, Any], event: dict[str, Any]) -> int:
+        name = str(event.get("event") or "")
+        progress = int(row.get("progress") or 0)
+        if name == "kb_publish_started":
+            progress = max(progress, 10)
+        elif name in ("kb_note_published", "kb_storyboard_copied", "kb_note_unchanged", "kb_storyboard_unchanged"):
+            progress = max(progress, 55)
+        elif name == "kb_reindex_started":
+            progress = max(progress, 75)
+        elif name in ("kb_reindex_completed", "kb_reindex_failed", "kb_reindex_skipped"):
+            progress = max(progress, 90)
+        elif name == "kb_publish_completed":
+            progress = max(progress, 98)
+        row["progress"] = min(100, progress)
+        return int(row["progress"])
+
+    @staticmethod
     def _progress_for_event(row: dict[str, Any], event: dict[str, Any]) -> int:
         if row.get("job_type") == "inbox":
             return StoryboardTUI._progress_for_inbox_event(row, event)
+        if row.get("job_type") == "hub":
+            return StoryboardTUI._progress_for_hub_event(row, event)
+        if row.get("job_type") == "kb_publish":
+            return StoryboardTUI._progress_for_kb_publish_event(row, event)
         name = str(event.get("event") or "")
         progress = int(row.get("progress") or 0)
         if name == "run_started":
@@ -1438,7 +2191,9 @@ class StoryboardTUI(App[None]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         button_id = event.button.id
-        if button_id == "add-queue":
+        if button_id == "browse-input":
+            self._open_file_browser()
+        elif button_id == "add-queue":
             self._enqueue_form_job()
         elif button_id == "clear-input":
             try:
@@ -1446,6 +2201,8 @@ class StoryboardTUI(App[None]):
                 self._set_run_message("")
             except Exception:
                 pass
+        elif button_id == "publish-job-kb":
+            self._enqueue_kb_publish_for_job()
         elif button_id == "cancel-job":
             self._cancel_active_job()
         elif button_id == "open-job-output":
@@ -1470,6 +2227,8 @@ class StoryboardTUI(App[None]):
             self._refresh_wiki_tables(update_domain_options=True)
             self._refresh_context_tables(update_domain_options=True)
             self._refresh_skills_table()
+            self._refresh_run_domain_options()
+            self._update_destination_controls()
             self._notify("Settings applied; tables refreshed.", "information")
         elif button_id == "inbox-scan":
             self._refresh_inbox_table(rescan=True, create=True)
@@ -1500,7 +2259,9 @@ class StoryboardTUI(App[None]):
             self._open_selected_skill()
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.select.id == "wiki-domain":
+        if event.select.id == "run-destination":
+            self._update_destination_controls()
+        elif event.select.id == "wiki-domain":
             self._wiki_domain_filter = str(event.value) or "__all__"
             self._refresh_wiki_tables(update_domain_options=False)
         elif event.select.id == "context-domain":

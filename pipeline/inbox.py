@@ -925,17 +925,26 @@ def _inbox_run_lock(work_path: Path) -> Iterator[Path]:
 def process_inbox(
     request: InboxRequest,
     *,
+    items: list[dict[str, Any]] | None = None,
     emit: EventCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Run one idempotent inbox pass under an exclusive work-dir lock."""
+    """Run one idempotent inbox pass under an exclusive work-dir lock.
+
+    ``items`` lets a caller process explicit files/folders (for example the TUI
+    file picker) without copying them into ``inbox/``. Each item must provide
+    the fields returned by :func:`discover_inbox_items`: ``key``,
+    ``relative_path``, ``path``, ``kind``, ``explicit_domain`` and ``name``.
+    When omitted, items are discovered under ``request.inbox_path``.
+    """
     with _inbox_run_lock(request.work_path):
-        return _process_inbox(request, emit=emit, cancel_event=cancel_event)
+        return _process_inbox(request, items=items, emit=emit, cancel_event=cancel_event)
 
 
 def _process_inbox(
     request: InboxRequest,
     *,
+    items: list[dict[str, Any]] | None = None,
     emit: EventCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
@@ -949,7 +958,8 @@ def _process_inbox(
     index = load_context_index(request.shared_path)
     wiki = WikiStore(request.domains_path, moc_min_notes=request.moc_min_notes)
 
-    items = discover_inbox_items(request.inbox_path)
+    candidate_items = list(items) if items is not None else discover_inbox_items(request.inbox_path)
+    items = candidate_items
     reporter.log(
         f"[inbox] Found {len(items)} candidate item(s) under {request.inbox_path}",
         event="inbox_scan_completed",

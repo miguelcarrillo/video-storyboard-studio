@@ -84,6 +84,56 @@ class InboxUnitTests(unittest.TestCase):
         self.assertIsNone(by_key["root.png"]["explicit_domain"])
         self.assertEqual(inbox.discover_inbox_items(self.tmp / "missing"), [])
 
+    def test_process_inbox_accepts_explicit_items_without_copying(self):
+        root = self._root("hub-explicit")
+        request = self._request(root, archive=False)
+        inbox.init_hub(request)
+        external = self.tmp / "external" / "fastapi-shot.png"
+        external.parent.mkdir(parents=True, exist_ok=True)
+        external.write_bytes(b"external-image")
+        item = {
+            "key": "external/fastapi-shot.png",
+            "relative_path": "fastapi-shot.png",
+            "path": external,
+            "kind": "image",
+            "explicit_domain": "backend-development",
+            "name": "fastapi-shot.png",
+        }
+        calls = []
+
+        def fake_extract(extract_item, req, item_root, emit, cancel_event):
+            calls.append(extract_item["key"])
+            emit({"event": "run_started", "ts": "2026-01-01T00:00:00", "kind": extract_item["kind"]})
+            item_root.mkdir(parents=True, exist_ok=True)
+            trajectory = item_root / "trajectory.json"
+            trajectory.write_text(json.dumps({"item": extract_item["key"]}), encoding="utf-8")
+            return {
+                "kind": "image",
+                "title": "Explicit External Screenshot",
+                "items": [{
+                    "category": "Concept",
+                    "title": "Explicit External Screenshot",
+                    "summary": "Processed directly from an external path.",
+                    "sub_points": ["No inbox copy"],
+                    "tags": ["fastapi"],
+                }],
+                "trajectory_path": str(trajectory),
+                "work_dir": str(item_root),
+            }
+
+        with mock.patch.object(inbox, "_extract_item", fake_extract):
+            summary = inbox.process_inbox(request, items=[item])
+        self.assertEqual(summary["processed"], 1)
+        self.assertEqual(summary["failed"], 0)
+        self.assertEqual(calls, ["external/fastapi-shot.png"])
+        self.assertTrue(external.is_file())
+        self.assertTrue((root / "domains" / "backend-development" / "wiki" / "Explicit External Screenshot.md").is_file())
+        self.assertEqual(list((root / "inbox").rglob("*.png")), [])
+        state = inbox.load_state(request.state_path)
+        entry = next(iter(state["items"].values()))
+        self.assertEqual(entry["domain"], "backend-development")
+        self.assertEqual(entry["routed_by"], "explicit")
+
     def test_context_index_parsing_and_domain_routing(self):
         index = inbox.parse_context_index("""
 # Context Index

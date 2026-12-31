@@ -98,6 +98,8 @@ class StoryboardTuiTests(unittest.IsolatedAsyncioTestCase):
         app.query_one("#video-prompt", Input).value = self.video_prompt
         app.query_one("#image-prompt", Input).value = self.image_prompt
         app.query_one("#bundle-prompt", Input).value = self.bundle_prompt
+        app.query_one("#kb-root", Input).value = str(self.tmp / "kb")
+        app.query_one("#kb-reindex", Switch).value = True
         # Isolate tests from any persisted jobs in the developer's local work/_jobs directory.
         app._jobs.clear()
         app._jobs_order.clear()
@@ -225,6 +227,214 @@ class StoryboardTuiTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(app.query_one("#cancel-job", Button).disabled)
             completed_row = [row for row in app._jobs.values() if row["status"] == "completed"][0]
             self.assertTrue(completed_row["output"].endswith("two-note.md"))
+
+    async def test_file_browser_filters_navigates_and_multiselects(self):
+        (self.inputs / "subdir").mkdir()
+        (self.inputs / "notes.txt").write_text("ignore", encoding="utf-8")
+        (self.inputs / "clip.mp4").write_bytes(b"video")
+        app = StoryboardTUI()
+        results: list = []
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            self._set_paths(app)
+            screen = tui.FileBrowserScreen(self.inputs, "image")
+            app.push_screen(screen, results.append)
+            await pilot.pause(0.2)
+            table = screen.query_one("#browser-table", DataTable)
+            self.assertEqual(table.row_count, 3)
+            self.assertEqual([str(table.get_row_at(i)[1]) for i in range(3)], ["subdir/", "one.png", "two.png"])
+
+            # Enter a folder, then go back up.
+            table.move_cursor(row=0)
+            await pilot.pause(0.05)
+            await pilot.click("#browser-activate")
+            await pilot.pause(0.1)
+            self.assertEqual(screen.current_dir, (self.inputs / "subdir").resolve())
+            self.assertEqual(screen.query_one("#browser-table", DataTable).row_count, 0)
+            await pilot.click("#browser-up")
+            await pilot.pause(0.1)
+            self.assertEqual(screen.current_dir, self.inputs.resolve())
+            table = screen.query_one("#browser-table", DataTable)
+            self.assertEqual(table.row_count, 3)
+
+            # Select all images (folder excluded), then toggle one off and queue one.
+            await pilot.click("#browser-select-all")
+            await pilot.pause(0.05)
+            self.assertEqual(screen.selected, {(self.inputs / "one.png").resolve(), (self.inputs / "two.png").resolve()})
+            table.move_cursor(row=1)
+            await pilot.pause(0.05)
+            await pilot.click("#browser-activate")
+            await pilot.pause(0.05)
+            self.assertEqual(screen.selected, {(self.inputs / "two.png").resolve()})
+            await pilot.click("#browser-queue")
+            await pilot.pause(0.15)
+        self.assertEqual(results, [[(self.inputs / "two.png").resolve()]])
+
+    async def test_multi_select_local_queue_adds_each_file(self):
+        app = StoryboardTUI()
+        captured: list = []
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            self._set_paths(app)
+            app.query_one("#job-type", Select).value = "image"
+            paths = [self.inputs / "one.png", self.inputs / "two.png"]
+            with mock.patch.object(jobs, "run_image_job", make_fake_image_service(self.output, captured)):
+                app._enqueue_selected_paths(paths, "image")
+                await wait_for(
+                    lambda: len(app._jobs) == 2 and all(row["status"] == "completed" for row in app._jobs.values()),
+                    pilot,
+                )
+                await pilot.pause(0.1)
+            self.assertEqual(len(captured), 2)
+            self.assertEqual(
+                {Path(captured_req["request"].image_path) for captured_req in captured},
+                set(paths),
+            )
+            self.assertEqual(app.query_one("#jobs-table", DataTable).row_count, 2)
+            self.assertIn("Queued 2 job(s)", str(app.query_one("#run-message", Static).render()))
+
+    async def test_hub_kb_batch_and_manual_publish(self):
+        hub_root = self.tmp / "hub-flow"
+        kb_root = self.tmp / "kb-flow"
+        (hub_root / "domains" / "backend-development").mkdir(parents=True)
+        (kb_root / "markdown").mkdir(parents=True)
+        (kb_root / "library").mkdir(parents=True)
+        captured_process: list = []
+        captured_publish: list = []
+
+        def fake_process_inbox(request, *, items=None, emit=None, cancel_event=None):
+            captured_process.append((request, items))
+            if emit is not None:
+                emit({"event": "inbox_scan_completed", "ts": "t", "count": len(items or [])})
+                for item in items or []:
+                    emit({
+                        "event": "inbox_item_completed",
+                        "ts": "t",
+                        "item": item["key"],
+                        "kind": item["kind"],
+                        "domain": "backend-development",
+                    })
+                emit({"event": "inbox_run_completed", "ts": "t", "processed": len(items or []), "domains": ["backend-development"]})
+            return {
+                "output_path": str(request.domains_path),
+                "domains": {"backend-development": {"links": {"links": 0}, "mocs": {"mocs": []}}},
+                "items": [
+                    {"key": item["key"], "kind": item["kind"], "domain": "backend-development", "status": "completed"}
+                    for item in (items or [])
+                ],
+                "processed": len(items or []),
+                "failed": 0,
+                "wiki_notes": len(items or []),
+            }
+
+        def fake_publish_kb(request, *, emit=None, **kwargs):
+            captured_publish.append(request)
+            if emit is not None:
+                emit({"event": "kb_publish_started", "ts": "t"})
+                emit({"event": "kb_publish_completed", "ts": "t"})
+            return {
+                "kb_root": str(request.kb_path),
+                "notes_created": 1,
+                "notes_updated": 0,
+                "notes_unchanged": 0,
+                "conflicts": [],
+                "errors": [],
+                "storyboards_copied": 1,
+                "storyboards_unchanged": 0,
+                "assets_copied": 0,
+                "reindex": {"ran": bool(request.reindex), "ok": True},
+            }
+
+        app = StoryboardTUI()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            self._set_inbox_paths(app, hub_root)
+            app.query_one("#kb-root", Input).value = str(kb_root)
+            app.query_one("#kb-reindex", Switch).value = True
+            app._refresh_run_domain_options()
+            await pilot.pause(0.1)
+            self.assertTrue(app.query_one("#run-domain", Select).disabled)
+            self.assertTrue(app.query_one("#run-publish", Switch).disabled)
+
+            app.query_one("#run-destination", Select).value = "kb"
+            await pilot.pause(0.1)
+            self.assertFalse(app.query_one("#run-domain", Select).disabled)
+            self.assertFalse(app.query_one("#run-publish", Switch).disabled)
+            app.query_one("#run-domain", Select).value = "backend-development"
+            await pilot.pause(0.1)
+            app.query_one("#job-type", Select).value = "video"
+            app.query_one("#input-path", Input).value = str(self.video)
+
+            with mock.patch.object(tui.inbox_core, "process_inbox", fake_process_inbox), \
+                    mock.patch.object(tui.kb_core, "publish_kb", fake_publish_kb):
+                await pilot.click("#add-queue")
+                await wait_for(
+                    lambda: any(
+                        row.get("job_type") == "hub" and row.get("status") == "completed"
+                        for row in app._jobs.values()
+                    ),
+                    pilot,
+                )
+                await pilot.pause(0.1)
+                self.assertEqual(len(captured_process), 1)
+                process_request, process_items = captured_process[0]
+                self.assertEqual(process_request.root, hub_root)
+                self.assertEqual(process_request.domains_path, hub_root / "domains")
+                self.assertFalse(process_request.archive)
+                self.assertEqual(len(process_items), 1)
+                self.assertEqual(process_items[0]["path"], self.video.resolve())
+                self.assertEqual(process_items[0]["kind"], "video")
+                self.assertEqual(process_items[0]["explicit_domain"], "backend-development")
+                self.assertEqual(len(captured_publish), 1)
+                publish_request = captured_publish[0]
+                self.assertEqual(publish_request.domains, ["backend-development"])
+                self.assertEqual(publish_request.kb_root, kb_root)
+                self.assertTrue(publish_request.reindex)
+                hub_row = next(row for row in app._jobs.values() if row.get("job_type") == "hub")
+                self.assertEqual(hub_row["kind"], "Knowledge Hub + KB")
+                self.assertEqual(hub_row["_hub_meta"]["domains"], ["backend-development"])
+                self.assertTrue(Path(hub_row["output"]).as_posix().endswith("markdown/03-Resources/auto"))
+
+                # Hub-only destination: no publish; can publish manually from Jobs.
+                app.query_one("#run-destination", Select).value = "hub"
+                await pilot.pause(0.1)
+                self.assertTrue(app.query_one("#run-publish", Switch).disabled)
+                app.query_one("#job-type", Select).value = "image"
+                app.query_one("#input-path", Input).value = str(self.inputs / "one.png")
+                await pilot.click("#add-queue")
+                await wait_for(
+                    lambda: sum(1 for row in app._jobs.values() if row.get("job_type") == "hub" and row.get("status") == "completed") == 2,
+                    pilot,
+                )
+                await pilot.pause(0.1)
+                self.assertEqual(len(captured_publish), 1)
+                hub_rows = [(job_id, row) for job_id, row in app._jobs.items() if row.get("job_type") == "hub"]
+                self.assertEqual(len(hub_rows), 2)
+                second_hub_id, second_hub_row = hub_rows[-1]
+                self.assertFalse(second_hub_row["_hub_meta"]["publish"])
+                self.assertEqual(second_hub_row["kind"], "Knowledge Hub")
+
+                tabs = app.query_one("#tabs", TabbedContent)
+                await pilot.click(tabs.get_tab("tab-jobs"))
+                await wait_for(lambda: tabs.active == "tab-jobs", pilot)
+                await pilot.pause(0.1)
+                jobs_table = app.query_one("#jobs-table", DataTable)
+                jobs_table.move_cursor(row=list(app._jobs.keys()).index(second_hub_id))
+                await pilot.pause(0.05)
+                await pilot.click("#publish-job-kb")
+                await wait_for(
+                    lambda: any(
+                        row.get("job_type") == "kb_publish" and row.get("status") == "completed"
+                        for row in app._jobs.values()
+                    ),
+                    pilot,
+                )
+                await pilot.pause(0.1)
+                self.assertEqual(len(captured_publish), 2)
+                manual_request = captured_publish[1]
+                self.assertEqual(manual_request.domains, ["backend-development"])
+                self.assertEqual(manual_request.kb_root, kb_root)
+                self.assertTrue(manual_request.reindex)
 
     async def test_build_requests_for_video_bundle_and_validation(self):
         app = StoryboardTUI()
