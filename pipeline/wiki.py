@@ -587,31 +587,41 @@ class WikiStore:
         for note in notes:
             by_target[note["link_target"]] = note
 
+        normalized_targets = {target: normalize_title(target) for target in by_target}
         tags_by_target = {
-            note["link_target"]: {tag.casefold() for tag in note.get("tags") or []}
-            for note in notes
+            target: {tag.casefold() for tag in _as_list(note.get("tags") or [])}
+            for target, note in by_target.items()
         }
         tokens_by_target = {
-            note["link_target"]: _title_tokens(str(note.get("title") or ""))
-            for note in notes
+            target: _title_tokens(str(note.get("title") or ""))
+            for target, note in by_target.items()
         }
-        selected: dict[str, set[str]] = {note["link_target"]: set() for note in notes}
-        for i, first in enumerate(notes):
-            first_target = first["link_target"]
-            scored: list[tuple[int, str]] = []
-            for j, second in enumerate(notes):
-                if i == j:
-                    continue
-                second_target = second["link_target"]
-                if normalize_title(first_target) == normalize_title(second_target):
-                    continue
-                shared_tags = len(tags_by_target[first_target] & tags_by_target[second_target])
-                shared_tokens = len(tokens_by_target[first_target] & tokens_by_target[second_target])
-                score = shared_tags * 3 + shared_tokens
-                if score > 0:
-                    scored.append((score, second_target))
-            scored.sort(key=lambda item: (-item[0], item[1].casefold()))
-            for _score, target in scored[:MAX_RELATED_NOTES]:
+        # Inverted indexes: score candidates by shared tags/tokens without O(n²).
+        tag_index: dict[str, list[str]] = {}
+        token_index: dict[str, list[str]] = {}
+        for target in by_target:
+            for tag in tags_by_target[target]:
+                tag_index.setdefault(tag, []).append(target)
+            for token in tokens_by_target[target]:
+                token_index.setdefault(token, []).append(target)
+
+        selected: dict[str, set[str]] = {target: set() for target in by_target}
+        for first_target in by_target:
+            first_norm = normalized_targets[first_target]
+            scores: dict[str, int] = {}
+            for tag in tags_by_target[first_target]:
+                for second_target in tag_index.get(tag, ()):
+                    if second_target != first_target and normalized_targets[second_target] != first_norm:
+                        scores[second_target] = scores.get(second_target, 0) + 3
+            for token in tokens_by_target[first_target]:
+                for second_target in token_index.get(token, ()):
+                    if second_target != first_target and normalized_targets[second_target] != first_norm:
+                        scores[second_target] = scores.get(second_target, 0) + 1
+            ranked = sorted(
+                ((score, target) for target, score in scores.items() if score > 0),
+                key=lambda item: (-item[0], item[1].casefold()),
+            )
+            for _score, target in ranked[:MAX_RELATED_NOTES]:
                 selected[first_target].add(target)
 
         # Symmetrize selected relations so generated notes link both ways.
@@ -631,19 +641,17 @@ class WikiStore:
             total_links += len(related)
             if not (note.get("generated") and note.get("kind") == WIKI_NOTE_KIND):
                 continue  # Never rewrite external/user-authored notes.
-            if list(note.get("related") or []) == related and Path(note["path"]).exists():
-                # Content may still be valid; ensure no stale write needed.
-                current = parse_wiki_note(Path(note["path"]))
-                if current is not None and list(current.get("related") or []) == related:
-                    continue
+            path = Path(note["path"])
+            if list(note.get("related") or []) == related and path.exists():
+                continue  # list_notes already parsed the current file.
+            markdown = render_wiki_note(note, related=related)
             old_text = ""
             try:
-                old_text = Path(note["path"]).read_text(encoding="utf-8", errors="replace")
+                old_text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 pass
-            markdown = render_wiki_note(note, related=related)
             if markdown != old_text:
-                _write_text_atomic(Path(note["path"]), markdown)
+                _write_text_atomic(path, markdown)
                 updated += 1
         return {"domain": domain_name, "updated": updated, "links": total_links}
 
@@ -708,9 +716,6 @@ class WikiStore:
         links = self.rebuild_links(domain_name)
         mocs = self.update_mocs(domain_name)
         return {"domain": domain_name, "links": links, "mocs": mocs}
-
-    def sync_all(self) -> list[dict[str, Any]]:
-        return [self.sync(domain) for domain in self.list_domains()]
 
     # ---------- storyboards ----------
 

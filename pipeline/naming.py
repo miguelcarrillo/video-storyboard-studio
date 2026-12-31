@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import threading
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -20,6 +22,12 @@ OUTPUT_INDEX_NAME = "_outputs.json"
 OUTPUT_INDEX_VERSION = 1
 FILENAME_MODES = ("content", "source")
 DEFAULT_SLUG_MAX_LENGTH = 80
+_OUTPUT_NAMER_LOCK = threading.RLock()
+
+
+def output_lock() -> threading.RLock:
+    """Serializes allocate → write → commit across concurrent workers."""
+    return _OUTPUT_NAMER_LOCK
 
 _WINDOWS_RESERVED_NAMES = {
     "con", "prn", "aux", "nul",
@@ -99,12 +107,28 @@ class OutputNamer:
         tmp.replace(self.index_path)
 
     def _output_key(self) -> str:
-        return str(self.output_root.resolve())
+        try:
+            return Path(os.path.relpath(self.output_root.resolve(), self.work_root.resolve())).as_posix()
+        except (OSError, ValueError):
+            return self.output_root.resolve().as_posix()
+
+    def _matches_output_root(self, entry: dict[str, Any], output_key: str) -> bool:
+        stored = str(entry.get("output_root") or "")
+        if stored == output_key:
+            return True
+        try:
+            candidate = Path(stored)
+            if candidate.is_absolute():
+                return candidate.resolve() == self.output_root.resolve()
+            back = Path(os.path.relpath((self.work_root / candidate).resolve(), self.work_root.resolve())).as_posix()
+            return back == output_key
+        except (OSError, ValueError):
+            return False
 
     def _owners(self, entries: dict[str, dict[str, Any]], output_key: str) -> dict[str, str]:
         owners: dict[str, str] = {}
         for key, entry in entries.items():
-            if entry.get("output_root") != output_key:
+            if not self._matches_output_root(entry, output_key):
                 continue
             filename = entry.get("filename")
             if isinstance(filename, str) and filename:
@@ -120,7 +144,7 @@ class OutputNamer:
         owners = self._owners(entries, output_key)
         old_entry = entries.get(source_key)
         old_name = ""
-        if isinstance(old_entry, dict) and old_entry.get("output_root") == output_key:
+        if isinstance(old_entry, dict) and self._matches_output_root(old_entry, output_key):
             old_name = str(old_entry.get("filename") or "")
         old_lower = old_name.lower()
 
@@ -164,12 +188,12 @@ class OutputNamer:
             "removed_previous": False,
             "kept_modified_previous": False,
         }
-        if isinstance(previous, dict) and previous.get("output_root") == output_key:
+        if isinstance(previous, dict) and self._matches_output_root(previous, output_key):
             prev_filename = str(previous.get("filename") or "")
             if prev_filename:
                 cleanup["previous_filename"] = prev_filename
             if prev_filename and prev_filename.lower() != filename.lower():
-                old_path = Path(output_key) / prev_filename
+                old_path = self.output_root / prev_filename
                 if old_path.exists():
                     prev_sha = str(previous.get("sha256") or "")
                     try:
@@ -188,7 +212,7 @@ class OutputNamer:
 
         # Hash the actual on-disk bytes so Windows CRLF conversion does not invalidate cleanup checks.
         try:
-            digest = hashlib.sha256((Path(output_key) / filename).read_bytes()).hexdigest()
+            digest = hashlib.sha256((self.output_root / filename).read_bytes()).hexdigest()
         except OSError:
             digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
         entries[source_key] = {
@@ -210,5 +234,6 @@ __all__ = [
     "OUTPUT_INDEX_NAME",
     "OUTPUT_INDEX_VERSION",
     "OutputNamer",
+    "output_lock",
     "slugify_title",
 ]

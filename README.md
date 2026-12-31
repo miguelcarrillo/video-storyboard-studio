@@ -46,7 +46,7 @@ The same pipeline also works on **screenshots** (one clean Markdown note per ima
 - **pHash frame deduplication** — near-identical frames are dropped before the agent sees them, keeping prompts lean.
 - **Long-video time-window chunking** — overlapping windows (`600s` with `20s` overlap by default, auto at ≥15 min), cached per-window JSON with prompt/language/model/input fingerprints (stale caches regenerate automatically; `--force-rechunk` overrides), boundary deduplication, and merged output.
 - **Bilingual output** — `--output-language en|es` switches both the generated storyboard text and HTML interface labels.
-- **Auditable artifacts** — `storyboard.json` (including per-chunk `chunk_summaries`), `trajectory.json` (with pipeline version, language, model, and prompt hash), `trajectory.md`, raw attempt logs, and cached chunk files in `work/<stem>/`.
+- **Auditable artifacts** — `storyboard.json` (including per-chunk `chunk_summaries`), `trajectory.json` (with pipeline version, language, model, and prompt hash), `trajectory.md`, raw attempt logs, and cached chunk files in `work/videos/<stem>/`.
 - **Screenshot/image notes** — pHash-deduped screenshots are analyzed with vision via OpenCode (`prompts/screenshot_final.md`) into normalized `image_note` items: a simple image usually yields one item, while a dense/composite image can yield multiple atomic items. Each image gets a clean Markdown note with YAML frontmatter (`source`, `captured_at` from EXIF/mtime, `category`, `tags`) and zero visual narration.
 - **Two-pass image bundle guides** — in `--batch-mode bundle`, each immediate subfolder of `--inputs-dir` becomes one topic bundle: pass 1 extracts cached per-image items, pass 2 merges overlapping points, enforces logical ordering (Concept → Process/Workflow → Comparison → Pitfalls → References/Diagrams), validates `source_refs` against real filenames, and renders one coherent Markdown guide. Loose images in the top-level folder remain individual notes.
 - **Content-based output filenames** — image notes and bundle guides default to an ASCII slug of the generated title (e.g. `IMG_8126_cropped.md` → `rol-del-design-engineer-puente-entre-diseno-y-desarrollo.md`), with `--filename-mode source` for original stems and `--slug-max-length` to cap length. Video HTML output remains source-stem based. Collisions get deterministic `-2`, `-3` suffixes via `work/_outputs.json`; renamed unmodified outputs are cleaned up while user-edited files are kept and logged.
@@ -54,6 +54,7 @@ The same pipeline also works on **screenshots** (one clean Markdown note per ima
 - **Periodic inbox processor + Obsidian-compatible wiki (M3)** — `python -m pipeline inbox` scans `inbox/<domain>/...` (or auto-classifies `inbox/` / `inbox/unclassified/` via `shared/CONTEXT_INDEX.md`), hashes items against an idempotent `state.json` registry, runs the existing video/image/bundle extraction pipelines under hidden provenance logs (`work/_logs/`), writes atomic `domains/<domain>/wiki/<Note Title>.md` notes with valid reciprocal `[[wikilinks]]`, generates `MOC - <tag>.md` Map of Content indexes when a topic tag reaches 5 notes, links wiki notes bidirectionally with companion HTML storyboards (`[Open Visual Storyboard](../storyboards/<stem>.html)` + `#wiki-links` backlinks), and archives completed raw inputs under `processed/`.
 - **Domain context, memory tiers, skills & bridges (M4)** — each domain gets a strictly line-capped hot `CONTEXT.md` (default 240 / max 250 lines), readable `MEMORY.md` + structured `memory.json` separating **Validated Baseline**, **Active Experiments**, and **Ruled-Out Approaches**, recurring procedural patterns drafted as modular staged `SKILL.md` candidates requiring explicit human approval/rejection (never auto-activated), and thin cross-tool bridge templates for OpenCode/AGENTS.md, Claude/CLAUDE.md, Gemini CLI and generic agents.
 - **Explicit KB publishing (M5)** — `python -m pipeline kb-publish` translates generated hub wiki notes into the shared KB: Markdown resource stubs (`type: resource`, `source: eval-storyboard`, KB-only frontmatter) in `markdown/03-Resources/auto/`, and companion HTML storyboards (+ `assets/`) in `library/generated/video-summaries/`. The hub stays local-only and read-only; publishing is explicit, idempotent, and never overwrites foreign stubs without `--force`.
+- **Resilient, bounded execution** — one `PipelineConfig` drives the CLI, TUI and service; `--max-workers` (default 4) bounds a thread pool over image extraction, bundle pass 1 and chunk windows; OpenCode runs under a 600s timeout and is killed on cancel; the error taxonomy retries only transient/validation failures (never programming errors); `work/` is namespaced by kind (`videos/`, `images/`, `bundles/`), state/output indexes are content-addressed, and an exclusive lock stops concurrent inbox runs.
 - **Local preprocessing** — only the synthesis step calls OpenCode; audio extraction, frame filtering, transcription, image hashing, and resizing stay on your machine.
 
 ---
@@ -223,17 +224,21 @@ python build_storyboard.py `
 Screenshot outputs:
 
 ```text
-work\<image-or-bundle>\
-├── items\<slug>\
-│   ├── image.jpg              # orientation-corrected, downscaled working copy
-│   ├── result.json            # normalized image_note items + trajectory
-│   ├── meta.json              # cache fingerprint (prompt/language/model/image/max-width)
-│   └── raw_attempt_*.txt
-├── items.json                 # standalone image aggregate (or items_pass1.json for bundles)
-├── bundle.json                # merged bundle document (bundle mode)
-├── bundle_result.json / bundle_meta.json   # pass-2 cache (bundle mode)
-├── trajectory.json / trajectory.md         # includes output_file / output_slug / filename_mode
-work\_outputs.json             # output filename ownership + content hash index (images/bundles)
+work\
+├── images\<image_stem>\       # (or bundles\<bundle_name>\ for bundle mode)
+│   ├── items\<slug>\
+│   │   ├── image.jpg          # orientation-corrected, downscaled working copy
+│   │   ├── result.json        # normalized image_note items + trajectory
+│   │   ├── meta.json          # cache fingerprint (prompt/language/model/image/max-width)
+│   │   └── raw_attempt_*.txt
+│   ├── items.json             # standalone image aggregate (or items_pass1.json for bundles)
+│   ├── bundle.json            # merged bundle document (bundle mode)
+│   ├── bundle_result.json / bundle_meta.json   # pass-2 cache (bundle mode)
+│   └── trajectory.json / trajectory.md         # includes output_file / output_slug / filename_mode
+├── videos\<video_stem>\       # audio, transcript, frames, chunks, storyboard.json, trajectory
+├── _outputs.json              # content-hash keyed output ownership (relative output_root)
+├── _logs\                     # run/dedupe logs, namespaced by kind
+└── _jobs\                     # service job state/events
 output\
 └── <title-slug>.md            # image note or bundle guide; <source-stem>.md with --filename-mode source
 ```
@@ -242,7 +247,7 @@ output\
 - Accidental duplicate screenshots are dropped with pHash dedupe; duplicate decisions are logged in trajectory/events.
 - Output filenames default to `--filename-mode content`: diacritics stripped, lowercase ASCII words joined by hyphens, capped by `--slug-max-length` (80). Example: title `Rol del Design Engineer: puente entre diseño y desarrollo` → `rol-del-design-engineer-puente-entre-diseno-y-desarrollo.md`.
 - `--filename-mode source` restores legacy stem filenames (e.g., `IMG_8126_cropped.md`) for image notes/bundles. Video HTML still always uses the video stem.
-- `work/_outputs.json` tracks source→filename ownership; duplicate titles become `-2`, `-3`, and unindexed existing files are never overwritten in content mode. If a title changes on rerun, an unmodified previous generated file is removed; a user-modified previous file is kept and logged with an `output_renamed` event. Work/cache directories stay source-based.
+- `work/_outputs.json` tracks content-hash → filename ownership (`image:<file-sha256>`, `bundle:<tree-sha256>`; `output_root` relative to `work/`) so moving the project keeps the index. Duplicate titles become `-2`, `-3`, and unindexed existing files are never overwritten in content mode. If a title changes on rerun, an unmodified previous generated file is removed; a user-modified previous file is kept and logged with an `output_renamed` event. Work/cache directories are namespaced by kind (`work/videos`, `work/images`, `work/bundles`); legacy flat cache dirs are still reused.
 - Changing the prompt, language, model, image, or `--max-width` invalidates the corresponding image cache automatically; `--force-rechunk` bypasses image and bundle caches.
 - M2 bundles are images-only; video files inside bundle subfolders are skipped with a warning in events/logs.
 
@@ -304,19 +309,20 @@ knowledge-hub/
 │       ├── wiki/                        # Atomic Obsidian notes + "MOC - <tag>.md" indexes
 │       └── storyboards/                 # Companion HTML storyboards + assets/<stem>/frames
 ├── shared/CONTEXT_INDEX.md              # Domain routing map (names + keywords/descriptions)
-├── work/_logs/<item>/                   # Hidden provenance: trajectory.json, events.jsonl, run.json
-└── state.json                           # Idempotent content-hash registry (SHA-256 per item)
+├── work/_logs/<kind>/<item>/            # Hidden provenance: trajectory.json, events.jsonl, run.json
+├── work/_inbox.lock                     # Exclusive lock while an inbox run is active
+└── state.json                           # Idempotent content-hash registry (`<kind>:<sha256>`)
 ```
 
 Behavior:
 
 - **Discovery** — each domain folder (e.g. `inbox/backend-development/`) routes explicitly; loose top-level files/images and `inbox/unclassified/...` are auto-classified from `shared/CONTEXT_INDEX.md` keywords (filename first, then extracted titles/tags/summary), falling back to `unclassified` (configurable with `--default-domain`). Immediate image subfolders become bundles; loose videos/images stay individual.
-- **Idempotent state registry** — `state.json` stores each inbox item's relative path, SHA-256 content hash (deterministic tree hash for bundle folders), resolved domain, processed path, produced wiki notes, and storyboard link. Unchanged completed items are skipped and never duplicate notes; modified files are reprocessed and update existing notes in place. Use `--force` to reprocess anyway.
+- **Idempotent state registry + run lock** — `state.json` is keyed by content hash (`<kind>:<sha256>` for files, `<kind>:<tree-sha256>` for bundle folders) and records source/processed paths, domain, produced wiki notes, storyboard link and provenance logs. Renaming or moving an input keeps its record; unchanged completed items are skipped and never duplicate notes; modified files are reprocessed and update existing notes in place. Legacy path-keyed entries are still read when their hash matches. An exclusive `work/_inbox.lock` rejects concurrent inbox runs, so two passes cannot corrupt state or duplicate notes. Use `--force` to reprocess anyway.
 - **Atomic wiki notes** — each extracted takeaway is written to `domains/<domain>/wiki/<Note Title>.md` with YAML frontmatter (`title`, `kind: "wiki_note"`, `domain`, `category`, `tags`, `summary`, `sources`, `storyboards`, `schema_version`, `generated_by`, `updated_at`). Note filenames are sanitized titles so Obsidian resolves `[[Note Title]]` links without aliases. Same-title updates union tags, key points, sources, and storyboards; user-authored notes with a colliding title are never overwritten (the generated note gets a numbered title).
 - **Valid reciprocal wikilinks** — after each pass, notes in the same domain are linked by shared tags (weighted) and title-token overlap into a `## Related` section. Only existing notes are linked and generated notes link both ways; external notes are never rewritten. User notes in the vault still participate as link targets.
 - **Map of Content indexes** — when a topic tag appears on at least 5 generated notes (`--moc-min-notes`), a lightweight `MOC - <tag>.md` index is created/updated with links to those notes; MOCs are excluded from note counts and related-link computation.
 - **Bidirectional storyboards** — videos become companion `domains/<domain>/storyboards/<stem>.html` with frames copied to `storyboards/assets/<stem>/`; wiki notes include `[Open Visual Storyboard](../storyboards/<stem>.html)` and the HTML gets a `#wiki-links` section linking back to its generated wiki notes.
-- **Archive + hidden provenance** — completed raw inputs move to `processed/<domain>/...` preserving relative paths (collision-safe `-<hash8>` suffixes keep older archived versions; identical re-drops are deduplicated). Each item's `trajectory.json`, extraction `events.jsonl`, and `run.json` stay under `work/_logs/<item>/` so the Obsidian vault stays clean. `--no-archive` keeps raw inputs in `inbox/`.
+- **Archive + hidden provenance** — completed raw inputs move to `processed/<domain>/...` preserving relative paths (collision-safe `-<hash8>` suffixes keep older archived versions; identical re-drops are deduplicated). Each item's `trajectory.json`, extraction `events.jsonl`, and `run.json` stay under `work/_logs/<kind>/<item>/` so the Obsidian vault stays clean. `--no-archive` keeps raw inputs in `inbox/`.
 - **Events** — `--events-jsonl` emits `inbox_scan_completed`, `inbox_item_started` / `inbox_item_completed` / `inbox_item_skipped` / `inbox_item_failed`, `inbox_domain_routed`, `wiki_note_written`, `wiki_storyboard_linked`, `wiki_synced`, `context_synced`, `inbox_run_completed` plus wrapped extraction events (each with `item`).
 
 ---
@@ -484,6 +490,8 @@ python build_storyboard.py --output-language es
 | `--chunk-seconds` | `600.0` | Window length when chunking |
 | `--chunk-overlap-seconds` | `20.0` | Overlap between adjacent windows |
 | `--output-language` / `--language` | `en` | Output language: `en` or `es` |
+| `--max-retries` | `2` | Retries after retryable OpenCode failures or model validation errors (programming errors are never retried) |
+| `--max-workers` | `4` | Bounded worker pool for loose images, bundle pass 1 and time-window chunks |
 | `--force-rechunk` | `False` | Ignore cached chunk/image/bundle results and regenerate |
 | `--model` | `None` | Optional OpenCode model override |
 | `--attach` / `--server` | `None` | URL of a running `opencode serve` instance |
@@ -496,23 +504,25 @@ python build_storyboard.py --output-language es
 
 The CLI is a thin wrapper over a headless core designed for Textual TUI and local web UI front ends:
 
-- **Textual TUI** — `pipeline/tui.py` + `python -m pipeline tui` provides Run/Jobs/Events/Outputs/Inbox/Wiki/Settings tabs over the same service requests, inbox processor, and event callbacks.
-- **Inbox + wiki core** — `pipeline/inbox.py` implements discovery, SHA-256 state registry, domain routing, archiving and orchestration (`InboxRequest`, `process_inbox`, `discover_inbox_items`, `init_hub`, `classify_domain`); `pipeline/wiki.py` implements atomic note upserts, reciprocal `[[wikilinks]]`, MOCs, storyboard backlink injection, and user-note protection (`WikiStore`); `pipeline/inbox_cli.py` backs `python -m pipeline inbox`.
-- **Context + skills + bridges** — `pipeline/context.py` implements memory CRUD/sync, `MEMORY.md`, capped `CONTEXT.md` rendering and `sync_domains`; `pipeline/skills.py` implements candidate detection, staging, `approve`/`reject` promotion and listing; `pipeline/bridges.py` renders/writes cross-tool adapter files; `pipeline/context_cli.py` backs `python -m pipeline context`.
-- **Structured events** — `--events-jsonl` prints one JSON object per line with `event`, `ts`, and payload fields. Video lifecycle events (`run_started`, `prep_*`, `single_shot_*`, `chunk_plan`, `chunk_attempt`, `chunk_reused`, `chunk_completed`, ...) share the stream with image/bundle events (`image_discovered` equivalents via run start, `image_prepare_started`, `image_extraction_attempt`, `image_extraction_completed`, `image_reused`, `image_duplicate_skipped`, `bundle_plan`, `bundle_pass1_item_done`, `bundle_pass1_completed`, `bundle_pass2_attempt`, `bundle_pass2_completed`, ..., `artifacts_written`, `run_completed`, `run_cancelled`, `run_failed`). `pipeline/events.py` provides `Reporter` for callbacks or JSONL.
-- **Service/job layer** — `pipeline/service.py` exposes `VideoJobRequest` (`run_job` / `run_video`), `ImageJobRequest` (`run_image_job`), `BundleJobRequest` (`run_bundle_job`), plus `list_inputs`, `list_bundle_dirs`, `list_prepared_work`, `job_status`, `list_jobs`, and `job_events`. Each job persists state to `work/_jobs/<job_id>.json` and its event stream to `work/_jobs/<job_id>.events.jsonl`; pass a `threading.Event` as `cancel_event` to cancel between chunks/images/passes (completed caches remain for resume).
+- **Core modules** — `pipeline/video.py` owns video preparation/synthesis/validation/HTML; `pipeline/cli.py` holds the CLI parser and orchestration (`build_storyboard.py` is a thin backwards-compatible shim); `pipeline/config.py` defines the single `PipelineConfig` + canonical defaults shared by CLI, TUI and service; `pipeline/parallel.py` provides bounded ordered workers; `pipeline/workspace.py` owns kind-namespaced work dirs.
+- **Errors & subprocesses** — `pipeline/errors.py` defines `FatalError` / `RetryableError` / `ValidationRepairError` (`OpenCodeError`, `OpenCodeTimeoutError`); `pipeline/opencode.py` runs OpenCode with `Popen`, a 600s default timeout, process-tree kill on timeout/cancel and UTF-8 JSONL-friendly output handling.
+- **Textual TUI** — `pipeline/tui.py` + `python -m pipeline tui` provides Run/Jobs/Events/Outputs/Inbox/Wiki/Settings tabs over the same `PipelineConfig`, service requests, inbox processor, and event callbacks.
+- **Inbox + wiki core** — `pipeline/inbox.py` implements discovery, content-hash state registry, exclusive run lock, domain routing, archiving and orchestration (`InboxRequest`, `process_inbox`, `discover_inbox_items`, `init_hub`, `classify_domain`); `pipeline/wiki.py` implements atomic note upserts, reciprocal `[[wikilinks]]` with a one-pass tag/token index, MOCs, storyboard backlink injection, and user-note protection (`WikiStore`); `pipeline/inbox_cli.py` backs `python -m pipeline inbox`.
+- **Context + skills + bridges** — `pipeline/context.py` implements memory CRUD/sync (single load/save per wiki sync), `MEMORY.md`, capped `CONTEXT.md` rendering and `sync_domains`; `pipeline/skills.py` implements candidate detection, staging, `approve`/`reject` promotion and listing; `pipeline/bridges.py` renders/writes cross-tool adapter files; `pipeline/context_cli.py` backs `python -m pipeline context`.
+- **Structured events** — `--events-jsonl` prints one JSON object per line with `event`, `ts`, and payload fields. `pipeline/events.py::EVENT_NAMES` is the canonical event vocabulary; every event is documented in the Event vocabulary table in [`pipeline/SCHEMA.md`](pipeline/SCHEMA.md) and a contract test keeps code and docs in sync. Repositories write UTF-8 JSONL (a Windows shell redirect `> events.jsonl` may use UTF-16LE; that is a shell artifact).
+- **Service/job layer** — `pipeline/service.py` exposes `VideoJobRequest`, `ImageJobRequest`, `BundleJobRequest` (with `from_config`), `run_job`, `run_image_job`, `run_bundle_job`, plus `list_inputs`, `list_bundle_dirs`, `list_prepared_work`, `load_job_state`, `list_jobs`, and `job_events`. Each job persists state to `work/_jobs/<job_id>.json` and its event stream to `work/_jobs/<job_id>.events.jsonl`; pass a `threading.Event` as `cancel_event` to cancel between chunks/images/passes and kill an active OpenCode subprocess (completed caches remain for resume).
 - **Normalized item schema** — `pipeline/schema.py` defines the versioned canonical item contract shared by video moments and image notes, plus the bundle document contract, with adapters (`normalized_item_from_moment`) and validation (`normalize_item`, `validate_bundle_response`). See [`pipeline/SCHEMA.md`](pipeline/SCHEMA.md).
 
 ```python
 from pipeline.service import (
     BundleJobRequest, ImageJobRequest, VideoJobRequest,
-    run_bundle_job, run_image_job, run_job, job_status, job_events,
+    run_bundle_job, run_image_job, run_job, load_job_state, job_events,
 )
 
 # Video storyboard
 video = VideoJobRequest(video_path=..., base_instructions=..., output_language="en")
 result = run_job(video, emit=lambda event: print(event["event"]))
-state = job_status(video.work_root, result["job_id"])
+state = load_job_state(video.work_root, result["job_id"])
 events = job_events(video.work_root, result["job_id"])
 
 # Standalone image note
@@ -530,13 +540,13 @@ result = run_bundle_job(bundle_req)
 
 ## Tests and CI
 
-The repository includes an offline `unittest` suite covering time-window slicing, chunk cache invalidation, parsing/validation, merging, prompt construction, HTML/Markdown rendering, image metadata/EXIF/pHash dedupe, image extraction caching, two-pass bundle merge/source validation, content-based filename slugging/collision/rename cleanup, service jobs/cancellation, Textual TUI request building/queue/cancel/output/Inbox/Wiki/Context/Skills actions, inbox discovery/state/archive/routing/cancellation, wiki upsert/wikilinks/MOCs/storyboard backlinks, M4 memory CRUD/auto-sync/context line caps, skill staging/approval/rejection, bridge templates, M5 KB publish translation/idempotency/conflicts/collisions, and pipeline orchestration. It needs no ffmpeg, Whisper model, or OpenCode server:
+The repository includes an offline `unittest` suite covering time-window slicing, chunk cache invalidation, parsing/validation, merging, prompt construction, HTML/Markdown rendering, image metadata/EXIF/pHash dedupe, image extraction caching, two-pass bundle merge/source validation, content-based filename slugging/collision/rename cleanup, service jobs/cancellation, Textual TUI request building/queue/cancel/output/Inbox/Wiki/Context/Skills actions, inbox discovery/content-hash state/archive/routing/cancellation/locking, wiki upsert/wikilinks/MOCs/storyboard backlinks, M4 memory CRUD/auto-sync/context line caps, skill staging/approval/rejection, bridge templates, M5 KB publish translation/idempotency/conflicts/collisions, Phase 3 error taxonomy/subprocess timeout+cancel/bounded parallelism/work-dir namespacing/content-hash indexes, event-vocabulary doc-vs-code contracts, and pipeline orchestration. It needs no ffmpeg, Whisper model, or OpenCode server:
 
 ```powershell
 python -m unittest discover -v
 ```
 
-GitHub Actions runs the same suite on every push and pull request (`.github/workflows/tests.yml`), and Dependabot checks Python and GitHub Actions updates weekly.
+GitHub Actions runs the same suite on every push and pull request on both `ubuntu-latest` and `windows-latest` (`.github/workflows/tests.yml`), and Dependabot checks Python and GitHub Actions updates weekly.
 
 ---
 
@@ -570,7 +580,7 @@ The generated HTML uses the light **System Design** design system included in [`
 
 ```text
 video-storyboard-studio/
-├── build_storyboard.py        # Main pipeline: prep, synthesis, chunking, validation, HTML render
+├── build_storyboard.py        # Thin backwards-compatible CLI shim (core in pipeline/)
 ├── prompts/
 │   ├── agent_final.md         # Production video storyboard prompt
 │   ├── screenshot_final.md    # Screenshot/image note prompt
@@ -583,28 +593,34 @@ video-storyboard-studio/
 ├── shared/CONTEXT_INDEX.md    # Global domain routing map (gitignored)
 ├── state.json                 # Idempotent inbox content-hash registry (gitignored)
 ├── pipeline/
-│   ├── events.py              # Reporter: callbacks + JSONL events
+│   ├── video.py               # Video core: prep, synthesis, validation, merging, HTML
+│   ├── cli.py                 # CLI parser + orchestration into PipelineConfig
+│   ├── config.py              # PipelineConfig + canonical defaults (CLI/TUI/service)
+│   ├── events.py              # Reporter + EVENT_NAMES canonical event catalog
+│   ├── errors.py              # Fatal/Retryable/ValidationRepair taxonomy + cancel helpers
+│   ├── opencode.py            # Popen/timeout/kill OpenCode invocation + JSON extraction
+│   ├── parallel.py            # Bounded ordered worker pool
+│   ├── workspace.py           # Kind-namespaced work dirs (videos/images/bundles)
 │   ├── service.py             # Video/image/bundle job requests + persistent state
-│   ├── schema.py + SCHEMA.md  # Normalized item + bundle + wiki note contracts
+│   ├── schema.py + SCHEMA.md  # Normalized item + bundle + wiki + job/state contracts
 │   ├── images.py              # Image discovery, EXIF, resize, pHash dedupe, pass-1 extraction
 │   ├── bundle.py              # Two-pass image bundle synthesis + validation/cache
-│   ├── naming.py              # Title slugging, filename collision index, safe rename cleanup
+│   ├── naming.py              # Title slugging, content-hash filename collision index
 │   ├── render_md.py           # YAML frontmatter + Markdown renderers
-│   ├── inbox.py + inbox_cli.py # M3 inbox processor, state registry, routing, archiving, CLI
+│   ├── inbox.py + inbox_cli.py # M3 inbox processor, content-hash state, lock, routing, CLI
 │   ├── wiki.py                # M3 Obsidian wiki: atomic notes, wikilinks, MOCs, storyboard links
 │   ├── context.py + context_cli.py # M4 CONTEXT/MEMORY tiers, line cap, sync, CLI
 │   ├── skills.py              # M4 candidate SKILL.md staging + human approve/reject
 │   ├── bridges.py             # M4 OpenCode/Claude/Gemini/generic bridge templates
 │   ├── kb_publish.py          # M5 explicit KB publish boundary (stubs + storyboards + assets)
 │   ├── tui.py + __main__.py   # Textual TUI (`python -m pipeline tui` / `inbox` / `context` / `kb-publish`)
-│   ├── prompts.py / opencode.py / errors.py
+│   ├── prompts.py / render_md.py
 ├── system-design/             # Design tokens, font, component kit, brand assets
 ├── docs/screenshots/          # README screenshots (synthetic demo storyboard)
 ├── tests/                     # Offline unit/integration tests
-├── .github/                   # CI workflow + Dependabot config
+├── .github/                   # CI workflow (Ubuntu + Windows) + Dependabot config
 ├── grade_helper.py            # Interactive evaluation grader
 ├── prep_inputs.py             # Preprocessing utility (shared audio/frame/transcript code)
-├── run_agent.py               # Legacy direct-write OpenCode agent runner (v1 prompt schema)
 ├── serve_opencode.ps1         # Helper to start local OpenCode server
 ├── USER_MANUAL.md             # Detailed usage scenarios and troubleshooting
 ├── NEXT_PHASES_PLAN.md        # Roadmap: multi-domain wiki & AI context hub

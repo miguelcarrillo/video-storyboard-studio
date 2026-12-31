@@ -230,13 +230,16 @@ Research, essays and outlines.
 
         state = inbox.load_state(root / "state.json")
         self.assertEqual(state["version"], inbox.STATE_VERSION)
-        self.assertEqual(state["items"]["backend-development/one.png"]["domain"], "backend-development")
-        self.assertEqual(state["items"]["backend-development/one.png"]["routed_by"], "explicit")
-        self.assertEqual(state["items"]["unclassified/fastapi shot.png"]["domain"], "backend-development")
-        self.assertEqual(state["items"]["unclassified/fastapi shot.png"]["routed_by"], "auto")
-        self.assertEqual(state["items"]["unclassified/unknown.png"]["domain"], "unclassified")
-        self.assertEqual(state["items"]["unclassified/unknown.png"]["routed_by"], "fallback")
-        self.assertEqual(state["items"]["backend-development/topic"]["processed_path"], "processed/backend-development/topic")
+        by_source = {entry["source_path"]: entry for entry in state["items"].values()}
+        for key, entry in state["items"].items():
+            self.assertEqual(key, inbox.state_item_key(entry["kind"], entry["sha256"]))
+        self.assertEqual(by_source["backend-development/one.png"]["domain"], "backend-development")
+        self.assertEqual(by_source["backend-development/one.png"]["routed_by"], "explicit")
+        self.assertEqual(by_source["unclassified/fastapi shot.png"]["domain"], "backend-development")
+        self.assertEqual(by_source["unclassified/fastapi shot.png"]["routed_by"], "auto")
+        self.assertEqual(by_source["unclassified/unknown.png"]["domain"], "unclassified")
+        self.assertEqual(by_source["unclassified/unknown.png"]["routed_by"], "fallback")
+        self.assertEqual(by_source["backend-development/topic"]["processed_path"], "processed/backend-development/topic")
 
         backend_wiki = root / "domains" / "backend-development" / "wiki"
         backend_titles = sorted(p.stem for p in backend_wiki.glob("*.md"))
@@ -256,7 +259,7 @@ Research, essays and outlines.
         self.assertIn("[[FastAPI Routing]]", (backend_wiki / "Dependency Injection.md").read_text(encoding="utf-8"))
         # Provenance logs exist inside work/_logs (trajectory, events, run metadata).
         logs_root = root / "work" / "_logs"
-        log_dirs = [p for p in logs_root.iterdir() if p.is_dir()]
+        log_dirs = sorted({p.parent for p in logs_root.rglob("run.json")})
         self.assertEqual(len(log_dirs), 4)
         for log_dir in log_dirs:
             self.assertTrue((log_dir / "run.json").is_file(), log_dir)
@@ -323,8 +326,8 @@ Research, essays and outlines.
         self.assertEqual(updated["tags"], ["fastapi", "python", "new-tag"])
         state_after = inbox.load_state(root / "state.json")
         self.assertNotEqual(
-            state_after["items"]["backend-development/one.png"]["sha256"],
-            state["items"]["backend-development/one.png"]["sha256"],
+            {e["sha256"] for e in state_after["items"].values() if e["source_path"] == "backend-development/one.png"},
+            {e["sha256"] for e in state["items"].values() if e["source_path"] == "backend-development/one.png"},
         )
         # Old archive version is preserved and the new version gets a deterministic suffix.
         processed_dir = root / "processed" / "backend-development"
@@ -397,10 +400,10 @@ Research, essays and outlines.
         self.assertEqual(note["tags"], ["fastapi"])
 
         state = inbox.load_state(root / "state.json")
-        entry = state["items"]["backend-development/demo.mp4"]
+        entry = {e["source_path"]: e for e in state["items"].values()}["backend-development/demo.mp4"]
         self.assertEqual(entry["storyboard"], "domains/backend-development/storyboards/demo.html")
         self.assertEqual(entry["wiki_notes"], ["Dependency Injection"])
-        self.assertTrue((root / "work" / "_logs" / entry["run_log"].split("/")[-2] / "trajectory.json").is_file())
+        self.assertTrue((root / entry["run_log"]).parent.joinpath("trajectory.json").is_file())
         self.assertTrue((root / "processed" / "backend-development" / "demo.mp4").is_file())
 
     def test_dry_run_no_archive_and_failure_retry(self):
@@ -429,10 +432,10 @@ Research, essays and outlines.
         self.assertEqual(failed["processed"], 0)
         self.assertTrue(input_path.exists())
         state = inbox.load_state(root / "state.json")
-        self.assertNotIn("backend-development/one.png", state["items"])
+        self.assertFalse(any(e.get("source_path") == "backend-development/one.png" for e in state["items"].values()))
         self.assertTrue(list((root / "domains").rglob("*.md")) == [])
         # The failed item run log is still recorded under work/_logs.
-        run_logs = list((root / "work" / "_logs").glob("*/run.json"))
+        run_logs = list((root / "work" / "_logs").rglob("run.json"))
         self.assertEqual(len(run_logs), 1)
         self.assertEqual(json.loads(run_logs[0].read_text(encoding="utf-8"))["status"], "failed")
 
@@ -460,7 +463,7 @@ Research, essays and outlines.
         self.assertEqual(processed["processed"], 1)
         self.assertEqual(processed["archived"], 0)
         self.assertTrue(input_path.exists())
-        entry = inbox.load_state(root / "state.json")["items"]["backend-development/one.png"]
+        entry = {e["source_path"]: e for e in inbox.load_state(root / "state.json")["items"].values()}["backend-development/one.png"]
         self.assertIsNone(entry["processed_path"])
 
     def test_cancel_before_item_raises_and_leaves_inbox_untouched(self):
@@ -573,7 +576,7 @@ Research, essays and outlines.
         self.assertIn("sources: 01.png, 02.png", bundle_note["sources"][0])
         self.assertTrue((root / "processed" / "backend-development" / "shot.png").is_file())
         self.assertTrue((root / "processed" / "backend-development" / "topic" / "02.png").is_file())
-        trajectories = list((root / "work" / "_logs").glob("*/trajectory.json"))
+        trajectories = list((root / "work" / "_logs").rglob("trajectory.json"))
         self.assertGreaterEqual(len(trajectories), 2)
 
 

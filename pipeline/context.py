@@ -238,6 +238,55 @@ def _unique_entry_id(memory: dict[str, Any], section: str, title: str, preferred
     return candidate
 
 
+def _upsert_memory_entry(
+    memory: dict[str, Any],
+    domain_name: str,
+    section_name: str,
+    title: str,
+    *,
+    details: str = "",
+    sources: Iterable[object] | None = None,
+    tags: Iterable[object] | None = None,
+    auto: bool = False,
+    entry_id: str | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Apply one create/update to an in-memory store; returns (action, entry)."""
+    clean_title = _clean_text(title)
+    if not clean_title:
+        raise ValueError("Memory entry requires a non-empty title.")
+    index, existing = _find_entry(memory, section_name, entry_id=entry_id, title=clean_title)
+    now = _now_iso()
+    if existing is not None:
+        updated = dict(existing)
+        if _clean_text(details):
+            updated["details"] = _clean_text(details)
+        updated["sources"] = _as_list([*(existing.get("sources") or []), *_as_list(sources or [])])
+        updated["tags"] = _as_list([*(existing.get("tags") or []), *_as_list(tags or [])])
+        if auto:
+            updated["auto"] = True
+        comparison_old = {k: v for k, v in existing.items() if k != "updated_at"}
+        comparison_new = {k: v for k, v in updated.items() if k != "updated_at"}
+        if comparison_old == comparison_new:
+            return "unchanged", existing
+        updated["updated_at"] = now
+        assert index is not None
+        memory[section_name][index] = updated
+        return "updated", updated
+
+    entry = {
+        "id": _unique_entry_id(memory, section_name, clean_title, entry_id),
+        "title": clean_title,
+        "details": _clean_text(details),
+        "sources": _as_list(sources or []),
+        "tags": _as_list(tags or []),
+        "auto": bool(auto),
+        "created_at": now,
+        "updated_at": now,
+    }
+    memory.setdefault(section_name, []).append(entry)
+    return "created", entry
+
+
 def add_memory_entry(
     domains_dir: Path,
     domain: str,
@@ -253,44 +302,15 @@ def add_memory_entry(
     """Create or update one structured memory entry and persist memory.json."""
     domain_name = normalize_domain(domain)
     section_name = normalize_memory_section(section)
-    clean_title = _clean_text(title)
-    if not clean_title:
-        raise ValueError("Memory entry requires a non-empty title.")
     memory = load_memory(domains_dir, domain_name)
     memory.setdefault("domain", domain_name)
-    index, existing = _find_entry(memory, section_name, entry_id=entry_id, title=clean_title)
-    now = _now_iso()
-    if existing is not None:
-        updated = dict(existing)
-        if _clean_text(details):
-            updated["details"] = _clean_text(details)
-        updated["sources"] = _as_list([*(existing.get("sources") or []), *_as_list(sources or [])])
-        updated["tags"] = _as_list([*(existing.get("tags") or []), *_as_list(tags or [])])
-        if auto:
-            updated["auto"] = True
-        comparison_old = {k: v for k, v in existing.items() if k != "updated_at"}
-        comparison_new = {k: v for k, v in updated.items() if k != "updated_at"}
-        if comparison_old == comparison_new:
-            return {"domain": domain_name, "section": section_name, "entry": existing, "action": "unchanged"}
-        updated["updated_at"] = now
-        assert index is not None
-        memory[section_name][index] = updated
+    action, entry = _upsert_memory_entry(
+        memory, domain_name, section_name, title,
+        details=details, sources=sources, tags=tags, auto=auto, entry_id=entry_id,
+    )
+    if action in ("created", "updated"):
         save_memory(domains_dir, domain_name, memory)
-        return {"domain": domain_name, "section": section_name, "entry": updated, "action": "updated"}
-
-    entry = {
-        "id": _unique_entry_id(memory, section_name, clean_title, entry_id),
-        "title": clean_title,
-        "details": _clean_text(details),
-        "sources": _as_list(sources or []),
-        "tags": _as_list(tags or []),
-        "auto": bool(auto),
-        "created_at": now,
-        "updated_at": now,
-    }
-    memory.setdefault(section_name, []).append(entry)
-    save_memory(domains_dir, domain_name, memory)
-    return {"domain": domain_name, "section": section_name, "entry": entry, "action": "created"}
+    return {"domain": domain_name, "section": section_name, "entry": entry, "action": action}
 
 
 def remove_memory_entry(domains_dir: Path, domain: str, section: str, entry_ref: str) -> bool:
@@ -337,8 +357,9 @@ def sync_memory_from_wiki(
     if wiki_notes is None:
         wiki_notes = WikiStore(domains_dir).list_notes(domain_name, include_mocs=False)
     memory = load_memory(domains_dir, domain_name)
+    memory.setdefault("domain", domain_name)
     added = updated = unchanged = 0
-    auto_titles: set[str] = set()
+    changed = False
     for note in wiki_notes:
         if not isinstance(note, dict):
             continue
@@ -350,21 +371,16 @@ def sync_memory_from_wiki(
         if section is None:
             continue
         entry_id = "wiki-" + slugify_title(title, fallback="note", max_length=60)
-        auto_titles.add(entry_id.casefold())
         # Move an auto entry if its source note changed memory section.
-        moved = False
         for other_section in MEMORY_SECTIONS:
             if other_section == section:
                 continue
             idx, existing = _find_entry(memory, other_section, entry_id=entry_id)
             if existing is not None and existing.get("auto") and idx is not None:
                 del memory[other_section][idx]
-                moved = True
-        if moved:
-            save_memory(domains_dir, domain_name, memory)
-            memory = load_memory(domains_dir, domain_name)
-        result = add_memory_entry(
-            domains_dir,
+                changed = True
+        action, _entry = _upsert_memory_entry(
+            memory,
             domain_name,
             section,
             title,
@@ -374,19 +390,22 @@ def sync_memory_from_wiki(
             auto=True,
             entry_id=entry_id,
         )
-        if result["action"] == "created":
+        if action == "created":
             added += 1
-        elif result["action"] == "updated":
+            changed = True
+        elif action == "updated":
             updated += 1
+            changed = True
         else:
             unchanged += 1
-        memory = load_memory(domains_dir, domain_name)
+    if changed:
+        save_memory(domains_dir, domain_name, memory)
     return {
         "domain": domain_name,
         "added": added,
         "updated": updated,
         "unchanged": unchanged,
-        "memory": load_memory(domains_dir, domain_name),
+        "memory": memory,
     }
 
 
@@ -742,11 +761,6 @@ def sync_domains(
     ]
 
 
-def memory_for_prompt(domains_dir: Path, domain: str) -> dict[str, Any]:
-    """Convenience API for external tools: load structured memory for a domain."""
-    return load_memory(domains_dir, domain)
-
-
 __all__ = [
     "CONTEXT_FILENAME",
     "CONTEXT_SCHEMA_VERSION",
@@ -762,7 +776,6 @@ __all__ = [
     "domain_dir",
     "empty_memory",
     "load_memory",
-    "memory_for_prompt",
     "memory_json_path",
     "memory_md_path",
     "normalize_memory_section",

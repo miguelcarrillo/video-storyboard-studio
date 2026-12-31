@@ -89,7 +89,7 @@ class OutputNamerTests(unittest.TestCase):
         self.assertEqual(entry["filename"], filename)
         self.assertEqual(entry["kind"], "image_note")
         self.assertEqual(entry["title"], "Rol del Design Engineer: puente entre diseño y desarrollo")
-        self.assertEqual(entry["output_root"], str(self.output.resolve()))
+        self.assertEqual(entry["output_root"], "../output")
         self.assertEqual(len(entry["sha256"]), 64)
 
     def test_collisions_and_reruns_are_deterministic(self):

@@ -8,7 +8,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-import build_storyboard as bs
+import pipeline.video as bs
 from pipeline.events import Reporter, build_event
 from pipeline.schema import (
     NORMALIZED_ITEM_FIELDS,
@@ -21,14 +21,12 @@ from pipeline.service import (
     job_events,
     job_events_path,
     job_state_path,
-    job_status,
     list_inputs,
     list_jobs,
     list_prepared_work,
     load_job_state,
     new_job_id,
     run_job,
-    run_video,
 )
 
 
@@ -325,7 +323,7 @@ class ServiceTests(unittest.TestCase):
 
         state_path = job_state_path(self.work_root, "job-test-1")
         self.assertTrue(state_path.exists())
-        state = job_status(self.work_root, "job-test-1")
+        state = load_job_state(self.work_root, "job-test-1")
         self.assertEqual(state["status"], "completed")
         self.assertEqual(state["job_id"], "job-test-1")
         self.assertEqual(state["moments"], 1)
@@ -355,7 +353,7 @@ class ServiceTests(unittest.TestCase):
         with mock.patch.object(bs, "invoke_opencode", lambda *a, **k: "not json"):
             with self.assertRaises(RuntimeError):
                 run_job(self._request(video, chunk_mode="off"), job_id="job-fail-1")
-        state = job_status(self.work_root, "job-fail-1")
+        state = load_job_state(self.work_root, "job-fail-1")
         self.assertEqual(state["status"], "failed")
         self.assertIn("valid storyboard JSON", state["error"])
         self.assertTrue(state["finished_at"])
@@ -379,19 +377,19 @@ class ServiceTests(unittest.TestCase):
         cancel_event = threading.Event()
         calls = []
 
-        def fake_invoke(prompt, run_dir, workdir, model, attach):
+        def fake_invoke(prompt, run_dir, workdir, model, attach, **kwargs):
             calls.append(prompt)
             cancel_event.set()
             return self.valid  # moment frame frame_0000_0010s.jpg is valid in the full frame set
 
-        request = self._request(video, chunk_mode="on", chunk_sec=600.0, overlap_sec=20.0)
+        request = self._request(video, chunk_mode="on", chunk_sec=600.0, overlap_sec=20.0, max_workers=1)
         with mock.patch.object(bs, "invoke_opencode", fake_invoke):
             with self.assertRaises(bs.PipelineCancelled):
                 run_job(request, job_id="job-cancel-1", cancel_event=cancel_event)
 
         self.assertEqual(len(calls), 1)  # second window was never sent to OpenCode
         self.assertTrue((self.work_root / "jobcancel" / "chunks" / "chunk_01_0000-1000.json").exists())
-        state = job_status(self.work_root, "job-cancel-1")
+        state = load_job_state(self.work_root, "job-cancel-1")
         self.assertEqual(state["status"], "cancelled")
         self.assertIn("cancel", state["error"].lower())
         names = [event["event"] for event in job_events(self.work_root, "job-cancel-1")]
@@ -405,13 +403,13 @@ class ServiceTests(unittest.TestCase):
         with mock.patch.object(bs, "invoke_opencode", lambda *a, **k: self.fail("should not call")):
             with self.assertRaises(bs.PipelineCancelled):
                 run_job(self._request(video), job_id="job-pre-1", cancel_event=cancel_event)
-        self.assertEqual(job_status(self.work_root, "job-pre-1")["status"], "cancelled")
+        self.assertEqual(load_job_state(self.work_root, "job-pre-1")["status"], "cancelled")
 
         video2 = self._setup_video("jobjsonl")
         buf = io.StringIO()
         with mock.patch.object(bs, "invoke_opencode", lambda *a, **k: self.valid):
             with redirect_stdout(buf):
-                run_video(self._request(video2), job_id="job-jsonl-1", events_jsonl=True)
+                run_job(self._request(video2), job_id="job-jsonl-1", events_jsonl=True)
         lines = [json.loads(line) for line in buf.getvalue().splitlines()]
         names = [line["event"] for line in lines]
         self.assertEqual(names[-1], "job_completed")

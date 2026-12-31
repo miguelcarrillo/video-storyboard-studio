@@ -7,7 +7,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-import build_storyboard as bs
+import pipeline.video as bs
 
 
 def moment(sec, title, ff, **extra):
@@ -48,7 +48,7 @@ class ChunkedCacheTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _make_fake_invoke(self, calls):
-        def fake_invoke(prompt, run_dir, workdir, model, attach):
+        def fake_invoke(prompt, run_dir, workdir, model, attach, **kwargs):
             calls.append(prompt)
             payload = json.loads(prompt.split("INPUT DATA:\n", 1)[1])
             window = payload.get("time_window")
@@ -321,7 +321,7 @@ class ProcessVideoTests(unittest.TestCase):
         video = self._setup_video("short1")
         calls = []
 
-        def fake(prompt, run_dir, workdir, model, attach):
+        def fake(prompt, run_dir, workdir, model, attach, **kwargs):
             calls.append(prompt)
             return self.valid_response
 
@@ -346,7 +346,7 @@ class ProcessVideoTests(unittest.TestCase):
         video = self._setup_video("short2")
         calls = []
 
-        def flaky(prompt, run_dir, workdir, model, attach):
+        def flaky(prompt, run_dir, workdir, model, attach, **kwargs):
             calls.append(prompt)
             if "TIME-WINDOW MODE" in prompt:
                 return self.valid_response
@@ -366,7 +366,7 @@ class ProcessVideoTests(unittest.TestCase):
         video = self._setup_video("short3")
         calls = []
 
-        def fake(prompt, run_dir, workdir, model, attach):
+        def fake(prompt, run_dir, workdir, model, attach, **kwargs):
             calls.append(prompt)
             return self.valid_response
 

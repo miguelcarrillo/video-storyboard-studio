@@ -4,7 +4,12 @@ import shutil
 import sys
 from pathlib import Path
 
-from build_storyboard import (
+from pipeline.config import (
+    DEFAULT_HASH_THRESHOLD,
+    DEFAULT_MAX_WIDTH,
+    DEFAULT_SAMPLE_FPS,
+)
+from pipeline.video import (
     VIDEO_EXTS,
     extract_audio,
     extract_candidate_frames,
@@ -19,7 +24,7 @@ def prepare_video(
     device: str,
     fps: float,
     hash_threshold: int,
-    max_width: int = 1280,
+    max_width: int = DEFAULT_MAX_WIDTH,
 ) -> None:
     stem = video_path.stem
     v_dir = work_root / stem
@@ -43,14 +48,14 @@ def prepare_video(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Prepare audio, transcript, and deduplicated candidate frames (shared build_storyboard preprocessing).")
+    parser = argparse.ArgumentParser(description="Prepare audio, transcript, and deduplicated candidate frames (shared pipeline preprocessing).")
     parser.add_argument("--videos-dir", type=Path, default=Path("videos"))
     parser.add_argument("--work-dir", type=Path, default=Path("work"))
     parser.add_argument("--whisper-model", default="base")
     parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
-    parser.add_argument("--fps", "--sample-fps", dest="fps", type=float, default=0.5)
-    parser.add_argument("--hash-threshold", type=int, default=6)
-    parser.add_argument("--max-width", type=int, default=1280)
+    parser.add_argument("--fps", "--sample-fps", dest="fps", type=float, default=DEFAULT_SAMPLE_FPS)
+    parser.add_argument("--hash-threshold", type=int, default=DEFAULT_HASH_THRESHOLD)
+    parser.add_argument("--max-width", type=int, default=DEFAULT_MAX_WIDTH)
     args = parser.parse_args()
 
     if args.fps <= 0:

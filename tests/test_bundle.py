@@ -100,7 +100,7 @@ class FakeOpenCode:
         self.cancel_after_first = cancel_after_first
         self.pass2_calls = 0
 
-    def __call__(self, prompt, run_dir, workdir, model, attach):
+    def __call__(self, prompt, run_dir, workdir, model, attach, **kwargs):
         self.calls.append(prompt)
         payload = json.loads(prompt.split("INPUT DATA:\n", 1)[1])
         if "image_file" in payload:
@@ -359,7 +359,7 @@ class RunBundleTests(unittest.TestCase):
         self.assertIn("### Core concept", md)
         self.assertIn("*Sources: 01.png, 02.png*", md)
 
-        work_dir = self.work / "topic"
+        work_dir = self.work / "bundles" / "topic"
         for name in ("items_pass1.json", "bundle.json", "bundle_result.json", "bundle_meta.json", "trajectory.json", "trajectory.md", "bundle_raw_attempt_0.txt"):
             self.assertTrue((work_dir / name).exists(), name)
         self.assertEqual(len(list((work_dir / "items").iterdir())), 2)
@@ -451,7 +451,7 @@ class RunBundleTests(unittest.TestCase):
         self.assertIn("PREVIOUS ATTEMPT ERROR", fake.calls[-1])
         self.assertIn("unknown source_ref", fake.calls[-1])
         self.assertEqual(result["items"], 1)
-        work_dir = self.work / "topic"
+        work_dir = self.work / "bundles" / "topic"
         self.assertTrue((work_dir / "bundle_raw_attempt_0.txt").exists())
         self.assertTrue((work_dir / "bundle_raw_attempt_1.txt").exists())
 
@@ -471,11 +471,11 @@ class RunBundleTests(unittest.TestCase):
         fake = FakeOpenCode(cancel_event=cancel, cancel_after_first=True)
         events = []
         with self.assertRaises(bs.PipelineCancelled):
-            self._run(fake, cancel_event=cancel, emit=events.append)
+            self._run(fake, cancel_event=cancel, emit=events.append, max_workers=1)
         self.assertEqual(len(fake.calls), 1)
         self.assertEqual(events[-1]["event"], "run_cancelled")
         self.assertEqual(events[-1]["kind"], "image_bundle")
-        self.assertEqual(len(list((self.work / "topic" / "items").iterdir())), 1)
+        self.assertEqual(len(list((self.work / "bundles" / "topic" / "items").iterdir())), 1)
 
     def test_run_bundle_job_language_prompt_and_empty_items(self):
         # Spanish language rule reaches both pass 1 and pass 2 prompts.

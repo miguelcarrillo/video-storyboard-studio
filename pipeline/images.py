@@ -19,10 +19,19 @@ import imagehash
 from PIL import Image, ImageOps
 
 from pipeline import PIPELINE_VERSION
-from pipeline.errors import PipelineCancelled, check_cancelled
+from pipeline.config import DEFAULT_MAX_WORKERS
+from pipeline.errors import (
+    FatalError,
+    PipelineCancelled,
+    ValidationRepairError,
+    check_cancelled,
+    is_retryable,
+)
 from pipeline.events import EventCallback, Reporter
-from pipeline.naming import DEFAULT_SLUG_MAX_LENGTH, OutputNamer
+from pipeline.naming import DEFAULT_SLUG_MAX_LENGTH, OutputNamer, output_lock
 from pipeline.opencode import extract_json_object, invoke_opencode
+from pipeline.parallel import run_ordered
+from pipeline.workspace import image_work_dir
 from pipeline.prompts import build_image_agent_prompt
 from pipeline.render_md import render_image_markdown, render_note_trajectory_md
 from pipeline.schema import NORMALIZED_SCHEMA_VERSION, SUPPORTED_LANGUAGES, normalize_item
@@ -397,15 +406,21 @@ def analyze_image(
             max_attempts=max_retries + 1,
         )
         try:
-            raw = invoke_opencode(prompt, run_dir=item_dir, workdir=Path.cwd(), model=model, attach=attach)
+            raw = invoke_opencode(
+                prompt, run_dir=item_dir, workdir=Path.cwd(), model=model, attach=attach,
+                cancel_event=cancel_event,
+            )
             (item_dir / f"raw_attempt_{attempt}.txt").write_text(raw, encoding="utf-8")
             parsed = extract_json_object(raw)
-            validated = validate_image_response(
-                parsed,
-                source=source,
-                captured_at=captured_at,
-                output_language=language,
-            )
+            try:
+                validated = validate_image_response(
+                    parsed,
+                    source=source,
+                    captured_at=captured_at,
+                    output_language=language,
+                )
+            except ValueError as exc:
+                raise ValidationRepairError(str(exc)) from exc
             result_file.write_text(json.dumps(validated, ensure_ascii=False, indent=2), encoding="utf-8")
             cache_meta = {
                 "cache_version": IMAGE_CACHE_VERSION,
@@ -436,9 +451,11 @@ def analyze_image(
                 "image_path": str(working_copy),
                 "item_dir": str(item_dir),
             }
-        except (FileNotFoundError, PipelineCancelled):
+        except (FileNotFoundError, PipelineCancelled, FatalError):
             raise
         except Exception as exc:
+            if not is_retryable(exc):
+                raise
             last_err = str(exc)
             reporter.log(
                 f"[image] Extraction failed for {source} on attempt {attempt + 1}: {last_err}",
@@ -464,6 +481,7 @@ def process_image_file(
     force_rechunk: bool = False,
     filename_mode: str = "content",
     slug_max_length: int = DEFAULT_SLUG_MAX_LENGTH,
+    analysis_result: dict[str, Any] | None = None,
     reporter: Reporter | None = None,
     emit: EventCallback | None = None,
     events_jsonl: bool = False,
@@ -478,7 +496,7 @@ def process_image_file(
     language = output_language if output_language in SUPPORTED_LANGUAGES else "en"
     work_root = Path(work_root)
     output_root = Path(output_root)
-    container_dir = work_root / stem
+    container_dir = image_work_dir(work_root, stem)
     item_dir = container_dir / "items" / image_slug(record)
     output_root.mkdir(parents=True, exist_ok=True)
     container_dir.mkdir(parents=True, exist_ok=True)
@@ -493,25 +511,49 @@ def process_image_file(
     )
     try:
         check_cancelled(cancel_event, "before image job")
-        result = analyze_image(
-            record,
-            item_dir,
-            base_instructions,
-            output_language=language,
-            model=model,
-            attach=attach,
-            max_width=max_width,
-            max_retries=max_retries,
-            force_rechunk=force_rechunk,
-            reporter=reporter,
-            cancel_event=cancel_event,
-        )
+        if analysis_result is not None:
+            result = analysis_result
+        else:
+            result = analyze_image(
+                record,
+                item_dir,
+                base_instructions,
+                output_language=language,
+                model=model,
+                attach=attach,
+                max_width=max_width,
+                max_retries=max_retries,
+                force_rechunk=force_rechunk,
+                reporter=reporter,
+                cancel_event=cancel_event,
+            )
         items = result["items"]
         note_title = str(result.get("note_title") or "").strip()
-        namer = OutputNamer(work_root, output_root, mode=filename_mode, max_length=slug_max_length)
-        source_key = f"image:{record['path']}"
-        output_filename = namer.allocate(source_key=source_key, title=note_title, fallback_stem=stem)
-        output_path = output_root / output_filename
+        markdown = render_image_markdown(
+            note_title,
+            source=source,
+            captured_at=str(record.get("captured_at") or ""),
+            items=items,
+        )
+        with output_lock():
+            namer = OutputNamer(work_root, output_root, mode=filename_mode, max_length=slug_max_length)
+            content_sha = str(record.get("file_sha256") or "")
+            if not content_sha:
+                try:
+                    content_sha = file_sha256(Path(str(record["path"])))
+                except OSError:
+                    content_sha = hashlib.sha256(source.encode("utf-8")).hexdigest()
+            source_key = f"image:{content_sha}"
+            output_filename = namer.allocate(source_key=source_key, title=note_title, fallback_stem=stem)
+            output_path = output_root / output_filename
+            output_path.write_text(markdown, encoding="utf-8")
+            cleanup = namer.commit(
+                source_key=source_key,
+                filename=output_filename,
+                title=note_title or stem,
+                kind="image_note",
+                markdown=markdown,
+            )
         trajectory: dict[str, Any] = dict(result.get("trajectory") or {})
         trajectory.update({
             "kind": "image_note",
@@ -536,21 +578,6 @@ def process_image_file(
                 for item in items
             ],
         })
-
-        markdown = render_image_markdown(
-            note_title,
-            source=source,
-            captured_at=str(record.get("captured_at") or ""),
-            items=items,
-        )
-        output_path.write_text(markdown, encoding="utf-8")
-        cleanup = namer.commit(
-            source_key=source_key,
-            filename=output_filename,
-            title=note_title or stem,
-            kind="image_note",
-            markdown=markdown,
-        )
         if cleanup["previous_filename"] and cleanup["previous_filename"].lower() != output_filename.lower():
             reporter.event(
                 "output_renamed",
@@ -634,6 +661,7 @@ def run_image_inputs(
     force_rechunk: bool = False,
     filename_mode: str = "content",
     slug_max_length: int = DEFAULT_SLUG_MAX_LENGTH,
+    max_workers: int = DEFAULT_MAX_WORKERS,
     emit: EventCallback | None = None,
     events_jsonl: bool = False,
     cancel_event: threading.Event | None = None,
@@ -645,7 +673,7 @@ def run_image_inputs(
     check_cancelled(cancel_event, "before image discovery")
     kept, duplicates = dedupe_image_records(records, hash_threshold)
     if duplicates:
-        logs_dir = Path(work_root) / "_logs"
+        logs_dir = Path(work_root) / "_logs" / "images"
         logs_dir.mkdir(parents=True, exist_ok=True)
         dedupe_path = logs_dir / "image_dedupe.json"
         dedupe_path.write_text(
@@ -660,8 +688,37 @@ def run_image_inputs(
                 duplicate_of=duplicate["duplicate_of"],
                 phash_distance=duplicate["phash_distance"],
             )
+    def _analyze(record: dict[str, Any]) -> dict[str, Any]:
+        check_cancelled(cancel_event, "before next image")
+        source = str(record["source"])
+        stem = output_stem_for_source(source)
+        item_dir = image_work_dir(work_root, stem) / "items" / image_slug(record)
+        try:
+            return analyze_image(
+                record,
+                item_dir,
+                base_instructions,
+                output_language=output_language,
+                model=model,
+                attach=attach,
+                max_width=max_width,
+                max_retries=max_retries,
+                force_rechunk=force_rechunk,
+                reporter=reporter,
+                cancel_event=cancel_event,
+            )
+        except PipelineCancelled as exc:
+            reporter.event("run_cancelled", kind="image_note", source=source, reason=str(exc))
+            raise
+        except Exception as exc:
+            reporter.event("run_failed", kind="image_note", source=source, error=str(exc))
+            raise
+
+    # Extraction (the expensive LLM calls) runs in the bounded pool; finalization
+    # runs sequentially in input order so filename allocation stays deterministic.
+    analyzed = run_ordered(kept, _analyze, max_workers=max_workers, cancel_event=cancel_event)
     results: list[dict[str, Any]] = []
-    for record in kept:
+    for record, analysis in zip(kept, analyzed):
         check_cancelled(cancel_event, "before next image")
         results.append(
             process_image_file(
@@ -677,6 +734,7 @@ def run_image_inputs(
                 force_rechunk=force_rechunk,
                 filename_mode=filename_mode,
                 slug_max_length=slug_max_length,
+                analysis_result=analysis,
                 emit=emit,
                 events_jsonl=events_jsonl,
                 cancel_event=cancel_event,

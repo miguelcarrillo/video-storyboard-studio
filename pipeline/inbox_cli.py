@@ -6,9 +6,26 @@ import argparse
 import sys
 from pathlib import Path
 
+from pipeline.config import (
+    DEFAULT_CHUNK_MODE,
+    DEFAULT_CHUNK_OVERLAP_SEC,
+    DEFAULT_CHUNK_SEC,
+    DEFAULT_CHUNK_THRESHOLD_SEC,
+    DEFAULT_DEVICE,
+    DEFAULT_FILENAME_MODE,
+    DEFAULT_HASH_THRESHOLD,
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_WIDTH,
+    DEFAULT_MAX_WORKERS,
+    DEFAULT_MOC_MIN_NOTES,
+    DEFAULT_OUTPUT_LANGUAGE,
+    DEFAULT_SAMPLE_FPS,
+    DEFAULT_SLUG_MAX_LENGTH,
+    DEFAULT_WHISPER_MODEL,
+)
 from pipeline.errors import PipelineCancelled
 from pipeline.inbox import InboxRequest, init_hub, process_inbox
-from pipeline.naming import DEFAULT_SLUG_MAX_LENGTH, FILENAME_MODES
+from pipeline.naming import FILENAME_MODES
 from pipeline.schema import SUPPORTED_LANGUAGES
 
 
@@ -36,24 +53,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true", help="List what would be processed without running extraction or writing outputs.")
     parser.add_argument("--force", action="store_true", help="Reprocess items even when their content hash is unchanged in state.json.")
     parser.add_argument("--no-archive", dest="archive", action="store_false", default=True, help="Leave raw inputs in inbox/ instead of moving them to processed/.")
-    parser.add_argument("--output-language", "--language", dest="output_language", default="en", choices=list(SUPPORTED_LANGUAGES))
+    parser.add_argument("--output-language", "--language", dest="output_language", default=DEFAULT_OUTPUT_LANGUAGE, choices=list(SUPPORTED_LANGUAGES))
     parser.add_argument("--model", default=None)
     parser.add_argument("--attach", "--server", dest="attach", default=None, help="Optional running OpenCode server URL (passed as --server).")
-    parser.add_argument("--whisper-model", default="base")
-    parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
-    parser.add_argument("--sample-fps", type=float, default=1.0)
-    parser.add_argument("--hash-threshold", type=int, default=5)
-    parser.add_argument("--max-width", type=int, default=1280)
+    parser.add_argument("--whisper-model", default=DEFAULT_WHISPER_MODEL)
+    parser.add_argument("--device", default=DEFAULT_DEVICE, choices=["cpu", "cuda"])
+    parser.add_argument("--sample-fps", type=float, default=DEFAULT_SAMPLE_FPS)
+    parser.add_argument("--hash-threshold", type=int, default=DEFAULT_HASH_THRESHOLD)
+    parser.add_argument("--max-width", type=int, default=DEFAULT_MAX_WIDTH)
     parser.add_argument("--skip-prep", action="store_true")
-    parser.add_argument("--chunk-mode", default="auto", choices=["auto", "on", "off"])
-    parser.add_argument("--chunk-threshold-seconds", type=float, default=900.0)
-    parser.add_argument("--chunk-seconds", type=float, default=600.0)
-    parser.add_argument("--chunk-overlap-seconds", type=float, default=20.0)
-    parser.add_argument("--max-retries", type=int, default=2)
+    parser.add_argument("--chunk-mode", default=DEFAULT_CHUNK_MODE, choices=["auto", "on", "off"])
+    parser.add_argument("--chunk-threshold-seconds", type=float, default=DEFAULT_CHUNK_THRESHOLD_SEC)
+    parser.add_argument("--chunk-seconds", type=float, default=DEFAULT_CHUNK_SEC)
+    parser.add_argument("--chunk-overlap-seconds", type=float, default=DEFAULT_CHUNK_OVERLAP_SEC)
+    parser.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES)
+    parser.add_argument("--max-workers", type=int, default=DEFAULT_MAX_WORKERS, help="Maximum concurrent local workers for image extraction, chunk windows and bundle pass 1.")
     parser.add_argument("--force-rechunk", action="store_true")
-    parser.add_argument("--filename-mode", default="content", choices=list(FILENAME_MODES))
+    parser.add_argument("--filename-mode", default=DEFAULT_FILENAME_MODE, choices=list(FILENAME_MODES))
     parser.add_argument("--slug-max-length", type=int, default=DEFAULT_SLUG_MAX_LENGTH)
-    parser.add_argument("--moc-min-notes", type=int, default=5, help="Topic tags with at least this many notes get a MOC index note.")
+    parser.add_argument("--moc-min-notes", type=int, default=DEFAULT_MOC_MIN_NOTES, help="Topic tags with at least this many notes get a MOC index note.")
     parser.add_argument("--default-domain", default="unclassified", help="Fallback domain for unclassified items with no keyword match.")
     parser.add_argument("--quiet", action="store_true", help="Suppress human/JSONL stdout output (events still go to callbacks).")
     parser.add_argument("--events-jsonl", action="store_true", help="Emit inbox + extraction events as JSON lines on stdout instead of human logs.")
@@ -88,6 +106,7 @@ def request_from_args(args: argparse.Namespace) -> InboxRequest:
         overlap_sec=args.chunk_overlap_seconds,
         max_retries=args.max_retries,
         force_rechunk=args.force_rechunk,
+        max_workers=args.max_workers,
         filename_mode=args.filename_mode,
         slug_max_length=args.slug_max_length,
         archive=args.archive,
@@ -112,6 +131,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--hash-threshold must be >= 0")
     if args.max_retries < 0:
         parser.error("--max-retries must be >= 0")
+    if args.max_workers < 1:
+        parser.error("--max-workers must be >= 1")
     if args.slug_max_length <= 0:
         parser.error("--slug-max-length must be greater than 0")
     if args.chunk_threshold_seconds <= 0:

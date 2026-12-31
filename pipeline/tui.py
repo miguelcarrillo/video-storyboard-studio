@@ -46,6 +46,14 @@ from pipeline import context as context_core
 from pipeline import inbox as inbox_core
 from pipeline import service as jobs
 from pipeline import skills as skills_core
+from pipeline.config import (
+    DEFAULT_DEVICE,
+    DEFAULT_FILENAME_MODE,
+    DEFAULT_MOC_MIN_NOTES,
+    DEFAULT_OUTPUT_LANGUAGE,
+    DEFAULT_WHISPER_MODEL,
+    PipelineConfig,
+)
 from pipeline.errors import PipelineCancelled
 from pipeline.wiki import WikiStore
 
@@ -155,6 +163,7 @@ class StoryboardTUI(App[None]):
         yield widget
 
     def compose(self) -> ComposeResult:
+        defaults = PipelineConfig()
         yield Header(show_clock=True)
         with TabbedContent(id="tabs"):
             with TabPane("Run", id="tab-run"):
@@ -233,29 +242,30 @@ class StoryboardTUI(App[None]):
             with TabPane("Settings", id="tab-settings"):
                 with VerticalScroll(id="settings-scroll"):
                     yield Label("Paths & Prompts", classes="section-title")
-                    yield from self._labelled("Work directory", Input(value="work", id="work-dir"))
-                    yield from self._labelled("Output directory", Input(value="output", id="output-dir"))
-                    yield from self._labelled("Excluded directory (video)", Input(value="excluded", id="excluded-dir"))
-                    yield from self._labelled("Video prompt file", Input(value="prompts/agent_final.md", id="video-prompt"))
-                    yield from self._labelled("Image prompt file (also bundle pass 1)", Input(value="prompts/screenshot_final.md", id="image-prompt"))
-                    yield from self._labelled("Bundle prompt file (pass 2)", Input(value="prompts/bundle_final.md", id="bundle-prompt"))
+                    yield from self._labelled("Work directory", Input(value=str(defaults.work_dir), id="work-dir"))
+                    yield from self._labelled("Output directory", Input(value=str(defaults.output_dir), id="output-dir"))
+                    yield from self._labelled("Excluded directory (video)", Input(value=str(defaults.excluded_dir), id="excluded-dir"))
+                    yield from self._labelled("Video prompt file", Input(value=str(defaults.prompt_file), id="video-prompt"))
+                    yield from self._labelled("Image prompt file (also bundle pass 1)", Input(value=str(defaults.image_prompt_file), id="image-prompt"))
+                    yield from self._labelled("Bundle prompt file (pass 2)", Input(value=str(defaults.bundle_prompt_file), id="bundle-prompt"))
 
                     yield Label("OpenCode & Output", classes="section-title")
                     yield from self._labelled(
                         "Output language",
-                        Select([("English", "en"), ("Spanish", "es")], value="en", allow_blank=False, id="output-language"),
+                        Select([("English", "en"), ("Spanish", "es")], value=defaults.output_language, allow_blank=False, id="output-language"),
                     )
                     yield from self._labelled("Model override (optional)", Input(placeholder="provider/model", id="model"))
                     yield from self._labelled("OpenCode server URL (optional)", Input(placeholder="http://127.0.0.1:4096", id="attach"))
-                    yield from self._labelled("Max width (px)", Input(value="1280", id="max-width"))
-                    yield from self._labelled("pHash threshold (frames/images)", Input(value="5", id="hash-threshold"))
-                    yield from self._labelled("Max retries per request", Input(value="2", id="max-retries"))
-                    yield from self._labelled("Force rechunk / reanalyze (ignore caches)", Switch(value=False, id="force-rechunk"))
+                    yield from self._labelled("Max width (px)", Input(value=str(defaults.max_width), id="max-width"))
+                    yield from self._labelled("pHash threshold (frames/images)", Input(value=str(defaults.hash_threshold), id="hash-threshold"))
+                    yield from self._labelled("Max retries per request", Input(value=str(defaults.max_retries), id="max-retries"))
+                    yield from self._labelled("Max concurrent workers", Input(value=str(defaults.max_workers), id="max-workers"))
+                    yield from self._labelled("Force rechunk / reanalyze (ignore caches)", Switch(value=defaults.force_rechunk, id="force-rechunk"))
                     yield from self._labelled(
                         "Filename mode (image notes / bundles)",
-                        Select([("Content title slug", "content"), ("Source stem", "source")], value="content", allow_blank=False, id="filename-mode"),
+                        Select([("Content title slug", "content"), ("Source stem", "source")], value=defaults.filename_mode, allow_blank=False, id="filename-mode"),
                     )
-                    yield from self._labelled("Slug max length", Input(value="80", id="slug-max-length"))
+                    yield from self._labelled("Slug max length", Input(value=str(defaults.slug_max_length), id="slug-max-length"))
 
                     yield Label("Inbox / Wiki", classes="section-title")
                     yield from self._labelled("Knowledge hub root", Input(value=".", id="hub-root"))
@@ -265,26 +275,26 @@ class StoryboardTUI(App[None]):
                     yield from self._labelled("Shared context index directory", Input(value="shared", id="shared-dir"))
                     yield from self._labelled("State registry file", Input(value="state.json", id="state-file"))
                     yield from self._labelled("Default fallback domain", Input(value="unclassified", id="inbox-default-domain"))
-                    yield from self._labelled("MOC threshold (notes per topic tag)", Input(value="5", id="inbox-moc-min-notes"))
+                    yield from self._labelled("MOC threshold (notes per topic tag)", Input(value=str(DEFAULT_MOC_MIN_NOTES), id="inbox-moc-min-notes"))
                     yield from self._labelled("Archive processed inputs", Switch(value=True, id="inbox-archive"))
                     yield from self._labelled("Force re-process unchanged items", Switch(value=False, id="inbox-force"))
                     yield from self._labelled("CONTEXT.md line cap", Input(value="240", id="context-max-lines"))
 
                     yield Label("Video Settings", classes="section-title")
-                    yield from self._labelled("Whisper model", Input(value="base", id="whisper-model"))
+                    yield from self._labelled("Whisper model", Input(value=defaults.whisper_model, id="whisper-model"))
                     yield from self._labelled(
                         "Device",
-                        Select([("CPU", "cpu"), ("CUDA", "cuda")], value="cpu", allow_blank=False, id="device"),
+                        Select([("CPU", "cpu"), ("CUDA", "cuda")], value=defaults.device, allow_blank=False, id="device"),
                     )
-                    yield from self._labelled("Sample FPS", Input(value="1.0", id="sample-fps"))
+                    yield from self._labelled("Sample FPS", Input(value=str(defaults.sample_fps), id="sample-fps"))
                     yield from self._labelled(
                         "Chunk mode",
-                        Select([("auto", "auto"), ("on", "on"), ("off", "off")], value="auto", allow_blank=False, id="chunk-mode"),
+                        Select([("auto", "auto"), ("on", "on"), ("off", "off")], value=defaults.chunk_mode, allow_blank=False, id="chunk-mode"),
                     )
-                    yield from self._labelled("Chunk threshold (seconds, auto)", Input(value="900", id="chunk-threshold-seconds"))
-                    yield from self._labelled("Chunk length (seconds)", Input(value="600", id="chunk-seconds"))
-                    yield from self._labelled("Chunk overlap (seconds)", Input(value="20", id="chunk-overlap-seconds"))
-                    yield from self._labelled("Skip prep (reuse transcript/frames)", Switch(value=False, id="skip-prep"))
+                    yield from self._labelled("Chunk threshold (seconds, auto)", Input(value=str(int(defaults.chunk_threshold_sec)), id="chunk-threshold-seconds"))
+                    yield from self._labelled("Chunk length (seconds)", Input(value=str(int(defaults.chunk_sec)), id="chunk-seconds"))
+                    yield from self._labelled("Chunk overlap (seconds)", Input(value=str(int(defaults.overlap_sec)), id="chunk-overlap-seconds"))
+                    yield from self._labelled("Skip prep (reuse transcript/frames)", Switch(value=defaults.skip_prep, id="skip-prep"))
 
                     with Horizontal(classes="button-row"):
                         yield Button("Apply & Refresh Tables", id="apply-settings", variant="primary")
@@ -358,104 +368,92 @@ class StoryboardTUI(App[None]):
             raise ValueError(f"{label} not found: {path}")
         return path.read_text(encoding="utf-8")
 
+    def _pipeline_config_from_form(self) -> PipelineConfig:
+        raw_input = self._value("input-path")
+        input_path = Path(raw_input).expanduser() if raw_input else Path(".")
+        config = PipelineConfig(
+            inputs_dir=input_path if input_path.is_dir() else input_path.parent,
+            excluded_dir=Path(self._value("excluded-dir") or "excluded").expanduser(),
+            work_dir=Path(self._value("work-dir") or "work").expanduser(),
+            output_dir=Path(self._value("output-dir") or "output").expanduser(),
+            prompt_file=Path(self._value("video-prompt") or "prompts/agent_final.md").expanduser(),
+            image_prompt_file=Path(self._value("image-prompt") or "prompts/screenshot_final.md").expanduser(),
+            bundle_prompt_file=Path(self._value("bundle-prompt") or "prompts/bundle_final.md").expanduser(),
+            filename_mode=self._select_value("filename-mode"),
+            slug_max_length=self._int_field("slug-max-length", "Slug max length", 1),
+            whisper_model=self._value("whisper-model") or DEFAULT_WHISPER_MODEL,
+            device=self._select_value("device") or DEFAULT_DEVICE,
+            sample_fps=self._float_field("sample-fps", "Sample FPS", 0.01),
+            hash_threshold=self._int_field("hash-threshold", "pHash threshold", 0),
+            max_width=self._int_field("max-width", "Max width", 1),
+            chunk_mode=self._select_value("chunk-mode"),
+            chunk_threshold_sec=self._float_field("chunk-threshold-seconds", "Chunk threshold", 1.0),
+            chunk_sec=self._float_field("chunk-seconds", "Chunk length", 1.0),
+            overlap_sec=self._float_field("chunk-overlap-seconds", "Chunk overlap", 0.0),
+            output_language=self._select_value("output-language") or DEFAULT_OUTPUT_LANGUAGE,
+            model=self._value("model") or None,
+            attach=self._value("attach") or None,
+            skip_prep=self._switch("skip-prep"),
+            force_rechunk=self._switch("force-rechunk"),
+            max_retries=self._int_field("max-retries", "Max retries", 0),
+            max_workers=self._int_field("max-workers", "Max workers", 1),
+        )
+        config.validate()
+        return config
+
     def _build_request_from_form(self) -> tuple[str, Any, str, str]:
         job_type = self._select_value("job-type")
         raw_input = self._value("input-path")
         if not raw_input:
             raise ValueError("Input path is required.")
         input_path = Path(raw_input).expanduser()
-        work_root = Path(self._value("work-dir") or "work")
-        output_root = Path(self._value("output-dir") or "output")
-        output_language = self._select_value("output-language")
-        model = self._value("model") or None
-        attach = self._value("attach") or None
-        max_width = self._int_field("max-width", "Max width", 1)
-        hash_threshold = self._int_field("hash-threshold", "pHash threshold", 0)
-        max_retries = self._int_field("max-retries", "Max retries", 0)
-        force_rechunk = self._switch("force-rechunk")
-        filename_mode = self._select_value("filename-mode")
-        slug_max_length = self._int_field("slug-max-length", "Slug max length", 1)
+        config = self._pipeline_config_from_form()
 
         if job_type == "video":
             if not input_path.is_file():
                 raise ValueError(f"Video file not found: {input_path}")
-            base_instructions = self._read_prompt(self._value("video-prompt"), "Video prompt file")
-            excluded_dir = Path(self._value("excluded-dir") or "excluded").expanduser()
+            base_instructions = self._read_prompt(str(config.prompt_file), "Video prompt file")
             excluded_files = (
-                sorted(p.name for p in excluded_dir.iterdir() if p.is_file())
-                if excluded_dir.is_dir() else []
+                sorted(p.name for p in config.excluded_dir.iterdir() if p.is_file())
+                if config.excluded_dir.is_dir() else []
             )
-            request = jobs.VideoJobRequest(
+            request = jobs.VideoJobRequest.from_config(
+                config,
                 video_path=input_path,
                 excluded_files=excluded_files,
-                work_root=work_root,
-                output_root=output_root,
                 base_instructions=base_instructions,
-                whisper_model=self._value("whisper-model") or "base",
-                device=self._select_value("device"),
-                sample_fps=self._float_field("sample-fps", "Sample FPS", 0.01),
-                hash_threshold=hash_threshold,
-                max_width=max_width,
-                model=model,
-                attach=attach,
-                skip_prep=self._switch("skip-prep"),
-                chunk_mode=self._select_value("chunk-mode"),
-                chunk_threshold_sec=self._float_field("chunk-threshold-seconds", "Chunk threshold", 1.0),
-                chunk_sec=self._float_field("chunk-seconds", "Chunk length", 1.0),
-                overlap_sec=self._float_field("chunk-overlap-seconds", "Chunk overlap", 0.0),
-                max_retries=max_retries,
-                output_language=output_language,
-                force_rechunk=force_rechunk,
             )
             return "video", request, str(input_path), input_path.stem
 
         if job_type == "image":
             if not input_path.is_file():
                 raise ValueError(f"Image file not found: {input_path}")
-            base_instructions = self._read_prompt(self._value("image-prompt"), "Image prompt file")
-            request = jobs.ImageJobRequest(
+            base_instructions = self._read_prompt(str(config.image_prompt_file), "Image prompt file")
+            request = jobs.ImageJobRequest.from_config(
+                config,
                 image_path=input_path,
-                work_root=work_root,
-                output_root=output_root,
                 base_instructions=base_instructions,
-                output_language=output_language,
-                model=model,
-                attach=attach,
-                max_width=max_width,
-                max_retries=max_retries,
-                force_rechunk=force_rechunk,
-                filename_mode=filename_mode,
-                slug_max_length=slug_max_length,
             )
             return "image", request, str(input_path), input_path.stem
 
         if job_type == "bundle":
             if not input_path.is_dir():
                 raise ValueError(f"Bundle folder not found: {input_path}")
-            image_instructions = self._read_prompt(self._value("image-prompt"), "Image prompt file")
-            bundle_instructions = self._read_prompt(self._value("bundle-prompt"), "Bundle prompt file")
-            request = jobs.BundleJobRequest(
+            image_instructions = self._read_prompt(str(config.image_prompt_file), "Image prompt file")
+            bundle_instructions = self._read_prompt(str(config.bundle_prompt_file), "Bundle prompt file")
+            request = jobs.BundleJobRequest.from_config(
+                config,
                 bundle_dir=input_path,
                 bundle_name=None,
-                work_root=work_root,
-                output_root=output_root,
                 image_instructions=image_instructions,
                 bundle_instructions=bundle_instructions,
-                output_language=output_language,
-                model=model,
-                attach=attach,
-                max_width=max_width,
-                hash_threshold=hash_threshold,
-                max_retries=max_retries,
-                force_rechunk=force_rechunk,
-                filename_mode=filename_mode,
-                slug_max_length=slug_max_length,
             )
             return "bundle", request, str(input_path), input_path.name
 
         raise ValueError(f"Unknown job type: {job_type!r}")
 
     def _build_inbox_request(self) -> inbox_core.InboxRequest:
+        config = self._pipeline_config_from_form()
         hub_root = Path(self._value("hub-root") or ".").expanduser()
         return inbox_core.InboxRequest(
             root=hub_root,
@@ -469,23 +467,24 @@ class StoryboardTUI(App[None]):
             image_prompt_file=Path(self._value("image-prompt") or "prompts/screenshot_final.md").expanduser(),
             bundle_prompt_file=Path(self._value("bundle-prompt") or "prompts/bundle_final.md").expanduser(),
             excluded_dir=Path(self._value("excluded-dir") or "excluded").expanduser(),
-            output_language=self._select_value("output-language"),
-            model=self._value("model") or None,
-            attach=self._value("attach") or None,
-            whisper_model=self._value("whisper-model") or "base",
-            device=self._select_value("device"),
-            sample_fps=self._float_field("sample-fps", "Sample FPS", 0.01),
-            hash_threshold=self._int_field("hash-threshold", "pHash threshold", 0),
-            max_width=self._int_field("max-width", "Max width", 1),
-            skip_prep=self._switch("skip-prep"),
-            chunk_mode=self._select_value("chunk-mode"),
-            chunk_threshold_sec=self._float_field("chunk-threshold-seconds", "Chunk threshold", 1.0),
-            chunk_sec=self._float_field("chunk-seconds", "Chunk length", 1.0),
-            overlap_sec=self._float_field("chunk-overlap-seconds", "Chunk overlap", 0.0),
-            max_retries=self._int_field("max-retries", "Max retries", 0),
-            force_rechunk=self._switch("force-rechunk"),
-            filename_mode=self._select_value("filename-mode"),
-            slug_max_length=self._int_field("slug-max-length", "Slug max length", 1),
+            output_language=config.output_language,
+            model=config.model,
+            attach=config.attach,
+            whisper_model=config.whisper_model,
+            device=config.device,
+            sample_fps=config.sample_fps,
+            hash_threshold=config.hash_threshold,
+            max_width=config.max_width,
+            skip_prep=config.skip_prep,
+            chunk_mode=config.chunk_mode,
+            chunk_threshold_sec=config.chunk_threshold_sec,
+            chunk_sec=config.chunk_sec,
+            overlap_sec=config.overlap_sec,
+            max_retries=config.max_retries,
+            force_rechunk=config.force_rechunk,
+            max_workers=config.max_workers,
+            filename_mode=config.filename_mode,
+            slug_max_length=config.slug_max_length,
             archive=self._switch("inbox-archive"),
             force=self._switch("inbox-force"),
             dry_run=False,

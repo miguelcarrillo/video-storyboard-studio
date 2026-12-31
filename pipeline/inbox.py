@@ -28,23 +28,41 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
-import build_storyboard as core
 from pipeline.bundle import run_bundle_job as run_bundle_pipeline
-from pipeline.errors import PipelineCancelled, check_cancelled
+from pipeline.config import (
+    DEFAULT_CHUNK_MODE,
+    DEFAULT_CHUNK_OVERLAP_SEC,
+    DEFAULT_CHUNK_SEC,
+    DEFAULT_CHUNK_THRESHOLD_SEC,
+    DEFAULT_DEVICE,
+    DEFAULT_FILENAME_MODE,
+    DEFAULT_HASH_THRESHOLD,
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_WIDTH,
+    DEFAULT_MAX_WORKERS,
+    DEFAULT_MOC_MIN_NOTES,
+    DEFAULT_OUTPUT_LANGUAGE,
+    DEFAULT_SAMPLE_FPS,
+    DEFAULT_SLUG_MAX_LENGTH,
+    DEFAULT_WHISPER_MODEL,
+)
+from pipeline.errors import FatalError, PipelineCancelled, check_cancelled
 from pipeline.events import EventCallback, Reporter, now_iso
 from pipeline.images import IMAGE_EXTS, make_image_record, process_image_file
-from pipeline.naming import DEFAULT_SLUG_MAX_LENGTH
 from pipeline.schema import SUPPORTED_LANGUAGES, normalized_item_from_moment
+from pipeline.video import VIDEO_EXTS, process_video, render_storyboard_html
+from pipeline.workspace import inbox_logs_dir
 from pipeline.wiki import (
-    MOC_MIN_NOTES,
     WikiStore,
     inject_storyboard_wiki_links,
     normalize_domain,
@@ -86,27 +104,28 @@ class InboxRequest:
     image_prompt_file: Path = Path("prompts/screenshot_final.md")
     bundle_prompt_file: Path = Path("prompts/bundle_final.md")
     excluded_dir: Path = Path("excluded")
-    output_language: str = "en"
+    output_language: str = DEFAULT_OUTPUT_LANGUAGE
     model: str | None = None
     attach: str | None = None
-    whisper_model: str = "base"
-    device: str = "cpu"
-    sample_fps: float = 1.0
-    hash_threshold: int = 5
-    max_width: int = 1280
+    whisper_model: str = DEFAULT_WHISPER_MODEL
+    device: str = DEFAULT_DEVICE
+    sample_fps: float = DEFAULT_SAMPLE_FPS
+    hash_threshold: int = DEFAULT_HASH_THRESHOLD
+    max_width: int = DEFAULT_MAX_WIDTH
     skip_prep: bool = False
-    chunk_mode: str = "auto"
-    chunk_threshold_sec: float = 900.0
-    chunk_sec: float = 600.0
-    overlap_sec: float = 20.0
-    max_retries: int = 2
+    chunk_mode: str = DEFAULT_CHUNK_MODE
+    chunk_threshold_sec: float = DEFAULT_CHUNK_THRESHOLD_SEC
+    chunk_sec: float = DEFAULT_CHUNK_SEC
+    overlap_sec: float = DEFAULT_CHUNK_OVERLAP_SEC
+    max_retries: int = DEFAULT_MAX_RETRIES
     force_rechunk: bool = False
-    filename_mode: str = "content"
+    max_workers: int = DEFAULT_MAX_WORKERS
+    filename_mode: str = DEFAULT_FILENAME_MODE
     slug_max_length: int = DEFAULT_SLUG_MAX_LENGTH
     archive: bool = True
     force: bool = False
     dry_run: bool = False
-    moc_min_notes: int = MOC_MIN_NOTES
+    moc_min_notes: int = DEFAULT_MOC_MIN_NOTES
     default_domain: str = DEFAULT_DOMAIN
     quiet: bool = False
     events_jsonl: bool = False
@@ -241,6 +260,11 @@ def item_sha256(path: Path) -> str:
             digest.update(b"\n")
         return digest.hexdigest()
     raise FileNotFoundError(f"Inbox item not found: {target}")
+
+
+def state_item_key(kind: str, digest: str) -> str:
+    """Content-addressed state key: renaming or moving an inbox item keeps its record."""
+    return f"{kind}:{digest}"
 
 
 def make_item_slug(key: str) -> str:
@@ -400,7 +424,7 @@ def classify_domain(text: str, index: dict[str, dict[str, Any]], *, default: str
 
 
 def _is_video(path: Path) -> bool:
-    return path.is_file() and path.suffix.lower() in core.VIDEO_EXTS
+    return path.is_file() and path.suffix.lower() in VIDEO_EXTS
 
 
 def _is_image(path: Path) -> bool:
@@ -552,7 +576,7 @@ def _extract_inbox_video(
 ) -> dict[str, Any]:
     language = request.output_language if request.output_language in SUPPORTED_LANGUAGES else "en"
     prompt = _read_prompt(request.prompt_path(request.video_prompt_file), "Video prompt file")
-    result = core.process_video(
+    result = process_video(
         video_path=item["path"],
         excluded_files=_excluded_files(request),
         work_root=item_root,
@@ -573,6 +597,7 @@ def _extract_inbox_video(
         max_retries=request.max_retries,
         output_language=language,
         force_rechunk=request.force_rechunk,
+        max_workers=request.max_workers,
         emit=emit,
         cancel_event=cancel_event,
         events_jsonl=False,
@@ -666,6 +691,7 @@ def _extract_inbox_bundle(
         force_rechunk=request.force_rechunk,
         filename_mode=request.filename_mode,
         slug_max_length=request.slug_max_length,
+        max_workers=request.max_workers,
         emit=emit,
         events_jsonl=False,
         cancel_event=cancel_event,
@@ -825,7 +851,7 @@ def write_domain_storyboard(
     storyboard = extraction.get("storyboard")
     if isinstance(storyboard, dict):
         language = request.output_language if request.output_language in SUPPORTED_LANGUAGES else "en"
-        markup = core.render_storyboard_html(storyboard, frames_rel_prefix=f"assets/{stem}", output_language=language)
+        markup = render_storyboard_html(storyboard, frames_rel_prefix=f"assets/{stem}", output_language=language)
         storyboard_path.write_text(markup, encoding="utf-8")
     elif extraction.get("staging_output") and Path(extraction["staging_output"]).is_file():
         storyboard_path.write_text(Path(extraction["staging_output"]).read_text(encoding="utf-8"), encoding="utf-8")
@@ -870,7 +896,43 @@ def _copy_trajectory(logs_dir: Path, extraction: dict[str, Any]) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+@contextmanager
+def _inbox_run_lock(work_path: Path) -> Iterator[Path]:
+    work_path = Path(work_path)
+    work_path.mkdir(parents=True, exist_ok=True)
+    lock_path = work_path / "_inbox.lock"
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError as exc:
+        raise FatalError(
+            f"Another inbox run is already active for {work_path} (lock: {lock_path}). "
+            "Wait for it to finish, or remove the stale lock if no run is active."
+        ) from exc
+    try:
+        os.write(fd, f"{os.getpid()} {now_iso()}\n".encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        yield lock_path
+    finally:
+        try:
+            lock_path.unlink()
+        except OSError:
+            pass
+
+
 def process_inbox(
+    request: InboxRequest,
+    *,
+    emit: EventCallback | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Run one idempotent inbox pass under an exclusive work-dir lock."""
+    with _inbox_run_lock(request.work_path):
+        return _process_inbox(request, emit=emit, cancel_event=cancel_event)
+
+
+def _process_inbox(
     request: InboxRequest,
     *,
     emit: EventCallback | None = None,
@@ -917,7 +979,12 @@ def process_inbox(
             if not path.exists():
                 continue
             digest = item_sha256(path)
-            prior = state["items"].get(item["key"])
+            key = state_item_key(item["kind"], digest)
+            prior = state["items"].get(key)
+            if prior is None:
+                legacy = state["items"].get(item["key"])
+                if isinstance(legacy, dict) and legacy.get("sha256") == digest:
+                    prior = legacy
             if (
                 not request.force
                 and isinstance(prior, dict)
@@ -967,7 +1034,7 @@ def process_inbox(
                 continue
 
             item_slug = make_item_slug(item["key"])
-            logs_dir = request.work_path / LOGS_DIR_NAME / item_slug
+            logs_dir = inbox_logs_dir(request.work_path, item["kind"], item_slug)
             logs_dir.mkdir(parents=True, exist_ok=True)
             events_path = logs_dir / "events.jsonl"
             events_path.write_text("", encoding="utf-8")
@@ -1104,7 +1171,8 @@ def process_inbox(
                     summary["archived"] += 1
                     run_record["processed_path"] = _display_path(final_processed, request.root)
 
-                state["items"][item["key"]] = {
+                state["items"][key] = {
+                    "key": key,
                     "source_path": item["key"],
                     "sha256": digest,
                     "kind": item["kind"],

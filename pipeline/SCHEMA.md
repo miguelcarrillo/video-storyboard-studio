@@ -102,8 +102,121 @@ Body sections: `## Key Points` (union bullets), `## Related` (valid reciprocal `
 - MOCs and non-generated hub notes are skipped. Publishing is idempotent (unchanged files are not rewritten; `created` is preserved) and refuses to overwrite a target stub lacking `source: eval-storyboard` unless `--force` is given.
 - `--reindex` triggers the KB's incremental `hermes-scout` reindex on demand after a publish that changed files (via `kb/agents/scripts/reindex.ps1|sh` or the CLI). The pipeline writes the working tree only; it never commits or pushes.
 
+## Categories
+
+The eight canonical English categories, in display order:
+
+`Concept`, `Definition`, `Process/Workflow`, `Instructions`, `Comparison`, `Pitfall`, `Reference/Bibliography`, `Diagram`
+
+`pipeline/schema.py::ALLOWED_CATEGORIES`, `pipeline/render_md.py::CATEGORY_ORDER` and
+`CATEGORY_LABELS` are kept in sync with this section by `tests/test_contracts.py`.
+
+## Event vocabulary
+
+`--events-jsonl` is a public stdout contract: one UTF-8 JSON object per line, each with
+`event` and ISO-8601 `ts` plus event-specific fields. The canonical set is
+`pipeline.events.EVENT_NAMES`; `tests/test_contracts.py` verifies code and docs stay in sync.
+
+| Event | Emitted when |
+|---|---|
+| `run_started` | A video run begins |
+| `prep_started` | Audio/frame extraction starts |
+| `prep_reused` | Cached transcript/frames are reused (`--skip-prep`) |
+| `transcribe_started` | Whisper transcription starts |
+| `prep_completed` | Transcript and candidate frames are ready |
+| `single_shot_attempt` | One single-shot OpenCode attempt starts |
+| `single_shot_completed` | Single-shot output was parsed and validated |
+| `single_shot_failed` | A retryable/repair attempt failed |
+| `fallback_to_chunking` | Single-shot failed and time-window chunking starts |
+| `chunk_plan` | Chunk window plan was computed |
+| `chunk_attempt` | One time-window OpenCode attempt starts |
+| `chunk_attempt_failed` | A retryable/repair chunk attempt failed |
+| `chunk_completed` | A chunk finished and was cached |
+| `chunk_reused` | A chunk was reused from cache |
+| `chunk_cache_stale` | A chunk cache fingerprint changed |
+| `chunk_cache_invalid` | A cached chunk failed validation and is regenerated |
+| `chunk_force_rechunk` | `--force-rechunk` ignored a cached chunk |
+| `chunk_skipped` | A time window contained no transcript/frames |
+| `artifacts_written` | Storyboard/trajectory/note artifacts were written |
+| `run_completed` | A video/image/bundle run finished successfully |
+| `run_cancelled` | A run was cancelled |
+| `run_failed` | A run failed |
+| `image_prepare_started` | Working-copy preparation for one image starts |
+| `image_prepare_completed` | Working-copy preparation for one image finishes |
+| `image_extraction_attempt` | One image extraction attempt starts |
+| `image_extraction_completed` | Image extraction returned normalized items |
+| `image_extraction_failed` | A retryable/repair image attempt failed |
+| `image_reused` | Cached image extraction was reused |
+| `image_cache_stale` | Image cache fingerprint changed |
+| `image_cache_invalid` | Cached image result failed validation |
+| `image_force_rechunk` | `--force-rechunk` ignored cached image extraction |
+| `image_duplicate_skipped` | A near-duplicate image was skipped by pHash |
+| `bundle_plan` | Bundle dedupe/plan was computed |
+| `bundle_pass1_item_done` | One bundle source finished pass 1 |
+| `bundle_pass1_completed` | All pass-1 bundle items finished |
+| `bundle_no_items` | Pass 1 produced no items; pass 2 is skipped |
+| `bundle_pass2_attempt` | One bundle merge attempt starts |
+| `bundle_pass2_completed` | Bundle merge succeeded |
+| `bundle_pass2_failed` | A retryable/repair bundle merge attempt failed |
+| `bundle_reused` | Cached bundle merge was reused |
+| `bundle_cache_stale` | Bundle merge cache fingerprint changed |
+| `bundle_cache_invalid` | Cached bundle merge failed validation |
+| `bundle_force_rechunk` | `--force-rechunk` ignored cached bundle merge |
+| `bundle_unsupported_input` | A bundle contained ignored/non-image inputs |
+| `output_renamed` | A previous generated output was renamed or cleaned up |
+| `inbox_scan_completed` | Inbox discovery finished |
+| `inbox_item_started` | One inbox item started processing |
+| `inbox_item_completed` | One inbox item was extracted, written to wiki and archived |
+| `inbox_item_skipped` | One inbox item matched its completed content-hash record |
+| `inbox_item_planned` | Dry-run planned one inbox item |
+| `inbox_item_failed` | One inbox item failed |
+| `inbox_domain_routed` | Domain was explicitly/automatically routed |
+| `inbox_cancelled` | Inbox run was cancelled |
+| `inbox_failed` | Inbox run failed as a whole |
+| `inbox_run_completed` | Inbox run summary finished |
+| `wiki_note_written` | An atomic wiki note was created/updated |
+| `wiki_storyboard_linked` | Storyboard HTML was linked to wiki notes |
+| `wiki_synced` | Wikilinks and MOCs were refreshed for a domain |
+| `context_synced` | `CONTEXT.md`/`MEMORY.md`/skills were refreshed |
+| `job_cancelled` | Service job cancelled |
+| `job_completed` | Service job completed |
+| `job_failed` | Service job failed |
+| `kb_publish_started` | Explicit KB publish run started |
+| `kb_note_published` | A KB resource stub was created or updated |
+| `kb_note_unchanged` | An existing KB stub matched the hub note |
+| `kb_note_conflict` | A foreign stub blocked an overwrite |
+| `kb_storyboard_copied` | A storyboard HTML/assets copy was written |
+| `kb_storyboard_unchanged` | A storyboard copy matched the source |
+| `kb_storyboard_missing` | A referenced hub storyboard did not exist |
+| `kb_reindex_started` | On-demand reindex was launched |
+| `kb_reindex_completed` | On-demand reindex finished successfully |
+| `kb_reindex_skipped` | Reindex skipped (dry-run or no changes) |
+| `kb_reindex_failed` | On-demand reindex failed |
+| `kb_publish_completed` | Explicit KB publish run finished |
+
+## Local state files
+
+These live under the tool's local hub/work tree (gitignored), never in the vault:
+
+- `state.json` — inbox registry keyed by content hash: `"<kind>:<sha256>"` for files,
+  `"<kind>:<tree-sha256>"` for bundle folders (`kind` = `video`/`image`/`bundle`). Each entry
+  stores `source_path`, `domain`, `processed_path`, `wiki_notes`, `storyboard`, `run_log`,
+  `trajectory_path`, and timestamps. Renaming or moving an input keeps its record; legacy
+  path-keyed entries are still read when their `sha256` matches.
+- `work/_outputs.json` — generated-output ownership keyed by content hash
+  (`image:<file-sha256>`, `bundle:<tree-sha256>`); `output_root` is stored relative to
+  `work_root` so moving the project does not orphan the index.
+- `work/` layout — kind-namespaced: `work/videos/<stem>/`, `work/images/<stem>/`,
+  `work/bundles/<name>/`, `work/_logs/<kind>/<item-slug>/`, `work/_jobs/<job-id>.json` and
+  `<job-id>.events.jsonl`. `work/_inbox.lock` is held for the duration of an inbox run
+  (exclusive create; a concurrent run fails cleanly with a lock message).
+- `events.jsonl` — UTF-8 JSON Lines. Shell redirection on Windows (for example
+  `python ... > events.jsonl`) may encode as UTF-16LE; that is a shell artifact, not a
+  pipeline output. The pipeline itself always writes UTF-8.
+
 ## Notes
 
 - Serialization is UTF-8 JSON; key order for normalized items follows `NORMALIZED_ITEM_FIELDS`.
+- `ALLOWED_CATEGORIES` and `render_md.CATEGORY_ORDER` are kept in sync by `tests/test_contracts.py`.
 - Existing `storyboard.json` v1 remains unchanged for backwards compatibility; consumers can adapt moments with `normalized_item_from_moment`.
 - M2 image extraction emits `kind: "image_note"` items; bundle pass 2 consumes pass-1 normalized items and produces a bundle document; M3 wiki synthesis (`pipeline/inbox.py` + `pipeline/wiki.py`) consumes normalized items and bundle documents deterministically and tracks inbox content hashes in `state.json`; M4 context/memory/skills (`pipeline/context.py`, `pipeline/skills.py`, `pipeline/bridges.py`) consume wiki notes/documents and produce `CONTEXT.md`, `MEMORY.md`/`memory.json`, staged/active `SKILL.md`, and cross-tool bridge files.

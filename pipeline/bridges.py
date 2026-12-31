@@ -147,19 +147,10 @@ def write_bridge_templates(shared_dir: Path | str) -> dict[str, Path]:
     return written
 
 
-def bridge_paths_for_domain(domains_dir: Path | str, domain: str) -> dict[str, str]:
-    """Convenience metadata for tests/UI: expected context/memory paths for a domain."""
-    return {
-        "context": str(context_path(Path(domains_dir), domain)),
-        "memory": str(memory_md_path(Path(domains_dir), domain)),
-    }
-
-
 __all__ = [
     "BRIDGE_FILENAMES",
     "BRIDGE_LABELS",
     "BRIDGE_TARGETS",
-    "bridge_paths_for_domain",
     "normalize_target",
     "render_bridge",
     "write_bridge",

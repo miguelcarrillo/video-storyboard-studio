@@ -1,8 +1,8 @@
 """Headless job/service layer for Video Storyboard Studio.
 
 Future UIs (Textual TUI, local web UI) should depend on this module and
-``pipeline.events`` rather than on CLI internals. The core pipeline remains in
-``build_storyboard.py`` for backwards compatibility.
+``pipeline.events`` rather than on CLI internals. The video core lives in
+``pipeline/video.py``.
 """
 
 from __future__ import annotations
@@ -16,13 +16,29 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
-import build_storyboard as core
 from pipeline.bundle import run_bundle_job as run_bundle_pipeline
+from pipeline.config import (
+    DEFAULT_CHUNK_MODE,
+    DEFAULT_CHUNK_OVERLAP_SEC,
+    DEFAULT_CHUNK_SEC,
+    DEFAULT_CHUNK_THRESHOLD_SEC,
+    DEFAULT_DEVICE,
+    DEFAULT_FILENAME_MODE,
+    DEFAULT_HASH_THRESHOLD,
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_WIDTH,
+    DEFAULT_MAX_WORKERS,
+    DEFAULT_OUTPUT_LANGUAGE,
+    DEFAULT_SAMPLE_FPS,
+    DEFAULT_SLUG_MAX_LENGTH,
+    DEFAULT_WHISPER_MODEL,
+    PipelineConfig,
+)
 from pipeline.errors import PipelineCancelled
 from pipeline.events import EventCallback, build_event, now_iso
 from pipeline.images import IMAGE_EXTS, make_image_record, process_image_file
-from pipeline.naming import DEFAULT_SLUG_MAX_LENGTH
 from pipeline.schema import NORMALIZED_SCHEMA_VERSION, NormalizedItem, normalized_item_from_moment, normalize_item
+from pipeline.video import VIDEO_EXTS, process_video
 
 JOBS_DIR_NAME = "_jobs"
 
@@ -34,21 +50,55 @@ class VideoJobRequest:
     work_root: Path = Path("work")
     output_root: Path = Path("output")
     base_instructions: str = ""
-    whisper_model: str = "base"
-    device: str = "cpu"
-    sample_fps: float = 1.0
-    hash_threshold: int = 5
-    max_width: int = 1280
+    whisper_model: str = DEFAULT_WHISPER_MODEL
+    device: str = DEFAULT_DEVICE
+    sample_fps: float = DEFAULT_SAMPLE_FPS
+    hash_threshold: int = DEFAULT_HASH_THRESHOLD
+    max_width: int = DEFAULT_MAX_WIDTH
     model: str | None = None
     attach: str | None = None
     skip_prep: bool = False
-    chunk_mode: str = "auto"
-    chunk_threshold_sec: float = 900.0
-    chunk_sec: float = 600.0
-    overlap_sec: float = 20.0
-    max_retries: int = 2
-    output_language: str = "en"
+    chunk_mode: str = DEFAULT_CHUNK_MODE
+    chunk_threshold_sec: float = DEFAULT_CHUNK_THRESHOLD_SEC
+    chunk_sec: float = DEFAULT_CHUNK_SEC
+    overlap_sec: float = DEFAULT_CHUNK_OVERLAP_SEC
+    max_retries: int = DEFAULT_MAX_RETRIES
+    output_language: str = DEFAULT_OUTPUT_LANGUAGE
     force_rechunk: bool = False
+    max_workers: int = DEFAULT_MAX_WORKERS
+
+    @classmethod
+    def from_config(
+        cls,
+        config: PipelineConfig,
+        *,
+        video_path: Path,
+        excluded_files: list[str] | None = None,
+        base_instructions: str = "",
+    ) -> "VideoJobRequest":
+        return cls(
+            video_path=video_path,
+            excluded_files=list(excluded_files or []),
+            work_root=config.work_dir,
+            output_root=config.output_dir,
+            base_instructions=base_instructions,
+            whisper_model=config.whisper_model,
+            device=config.device,
+            sample_fps=config.sample_fps,
+            hash_threshold=config.hash_threshold,
+            max_width=config.max_width,
+            model=config.model,
+            attach=config.attach,
+            skip_prep=config.skip_prep,
+            chunk_mode=config.chunk_mode,
+            chunk_threshold_sec=config.chunk_threshold_sec,
+            chunk_sec=config.chunk_sec,
+            overlap_sec=config.overlap_sec,
+            max_retries=config.max_retries,
+            output_language=config.output_language,
+            force_rechunk=config.force_rechunk,
+            max_workers=config.max_workers,
+        )
 
     def process_kwargs(self) -> dict[str, Any]:
         return {
@@ -72,6 +122,7 @@ class VideoJobRequest:
             "max_retries": self.max_retries,
             "output_language": self.output_language,
             "force_rechunk": self.force_rechunk,
+            "max_workers": self.max_workers,
         }
 
     def summary(self) -> dict[str, Any]:
@@ -94,14 +145,37 @@ class ImageJobRequest:
     work_root: Path = Path("work")
     output_root: Path = Path("output")
     base_instructions: str = ""
-    output_language: str = "en"
+    output_language: str = DEFAULT_OUTPUT_LANGUAGE
     model: str | None = None
     attach: str | None = None
-    max_width: int = 1280
-    max_retries: int = 2
+    max_width: int = DEFAULT_MAX_WIDTH
+    max_retries: int = DEFAULT_MAX_RETRIES
     force_rechunk: bool = False
-    filename_mode: str = "content"
+    filename_mode: str = DEFAULT_FILENAME_MODE
     slug_max_length: int = DEFAULT_SLUG_MAX_LENGTH
+
+    @classmethod
+    def from_config(
+        cls,
+        config: PipelineConfig,
+        *,
+        image_path: Path,
+        base_instructions: str = "",
+    ) -> "ImageJobRequest":
+        return cls(
+            image_path=image_path,
+            work_root=config.work_dir,
+            output_root=config.output_dir,
+            base_instructions=base_instructions,
+            output_language=config.output_language,
+            model=config.model,
+            attach=config.attach,
+            max_width=config.max_width,
+            max_retries=config.max_retries,
+            force_rechunk=config.force_rechunk,
+            filename_mode=config.filename_mode,
+            slug_max_length=config.slug_max_length,
+        )
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -125,15 +199,45 @@ class BundleJobRequest:
     output_root: Path = Path("output")
     image_instructions: str = ""
     bundle_instructions: str = ""
-    output_language: str = "en"
+    output_language: str = DEFAULT_OUTPUT_LANGUAGE
     model: str | None = None
     attach: str | None = None
-    max_width: int = 1280
-    hash_threshold: int = 5
-    max_retries: int = 2
+    max_width: int = DEFAULT_MAX_WIDTH
+    hash_threshold: int = DEFAULT_HASH_THRESHOLD
+    max_retries: int = DEFAULT_MAX_RETRIES
     force_rechunk: bool = False
-    filename_mode: str = "content"
+    filename_mode: str = DEFAULT_FILENAME_MODE
     slug_max_length: int = DEFAULT_SLUG_MAX_LENGTH
+    max_workers: int = DEFAULT_MAX_WORKERS
+
+    @classmethod
+    def from_config(
+        cls,
+        config: PipelineConfig,
+        *,
+        bundle_dir: Path,
+        bundle_name: str | None = None,
+        image_instructions: str = "",
+        bundle_instructions: str = "",
+    ) -> "BundleJobRequest":
+        return cls(
+            bundle_dir=bundle_dir,
+            bundle_name=bundle_name,
+            work_root=config.work_dir,
+            output_root=config.output_dir,
+            image_instructions=image_instructions,
+            bundle_instructions=bundle_instructions,
+            output_language=config.output_language,
+            model=config.model,
+            attach=config.attach,
+            max_width=config.max_width,
+            hash_threshold=config.hash_threshold,
+            max_retries=config.max_retries,
+            force_rechunk=config.force_rechunk,
+            filename_mode=config.filename_mode,
+            slug_max_length=config.slug_max_length,
+            max_workers=config.max_workers,
+        )
 
     def resolved_name(self) -> str:
         return self.bundle_name or self.bundle_dir.name
@@ -154,7 +258,7 @@ class BundleJobRequest:
 
 
 def list_inputs(videos_dir: Path, extensions: Iterable[str] | None = None) -> list[Path]:
-    exts = {ext.lower() for ext in (extensions if extensions is not None else (core.VIDEO_EXTS | IMAGE_EXTS))}
+    exts = {ext.lower() for ext in (extensions if extensions is not None else (VIDEO_EXTS | IMAGE_EXTS))}
     root = Path(videos_dir)
     if not root.is_dir():
         return []
@@ -175,14 +279,25 @@ def list_bundle_dirs(inputs_dir: Path) -> list[Path]:
 
 
 def list_prepared_work(work_root: Path) -> list[Path]:
-    """Folders under work_root that have a transcript.json ready for synthesis."""
+    """Folders under work_root (kind-namespaced or legacy) with transcript.json ready."""
     root = Path(work_root)
     if not root.is_dir():
         return []
-    return sorted(
+    found: list[Path] = []
+    videos_dir = root / "videos"
+    if videos_dir.is_dir():
+        found.extend(
+            p for p in videos_dir.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and (p / "transcript.json").exists()
+        )
+    found.extend(
         p for p in root.iterdir()
-        if p.is_dir() and not p.name.startswith("_") and (p / "transcript.json").exists()
+        if p.is_dir()
+        and not p.name.startswith(("_", "."))
+        and p.name not in {"videos", "images", "bundles"}
+        and (p / "transcript.json").exists()
     )
+    return sorted(found)
 
 
 def jobs_dir(work_root: Path) -> Path:
@@ -216,10 +331,6 @@ def save_job_state(work_root: Path, state: dict[str, Any]) -> None:
 def load_job_state(work_root: Path, job_id: str) -> dict[str, Any]:
     path = job_state_path(work_root, job_id)
     return json.loads(path.read_text(encoding="utf-8"))
-
-
-def job_status(work_root: Path, job_id: str) -> dict[str, Any]:
-    return load_job_state(work_root, job_id)
 
 
 def list_jobs(work_root: Path) -> list[dict[str, Any]]:
@@ -365,7 +476,7 @@ def run_job(
     job_id = job_id or new_job_id(request.video_path.stem)
 
     def run_fn(append_event: EventCallback) -> dict[str, Any]:
-        return core.process_video(
+        return process_video(
             **request.process_kwargs(),
             emit=append_event,
             cancel_event=cancel_event,
@@ -385,11 +496,6 @@ def run_job(
         events_jsonl=events_jsonl,
         run_fn=run_fn,
     )
-
-
-def run_video(request: VideoJobRequest, **kwargs: Any) -> dict[str, Any]:
-    """Alias for run_job (single-video request)."""
-    return run_job(request, **kwargs)
 
 
 def run_image_job(
@@ -469,6 +575,7 @@ def run_bundle_job(
             force_rechunk=request.force_rechunk,
             filename_mode=request.filename_mode,
             slug_max_length=request.slug_max_length,
+            max_workers=request.max_workers,
             emit=append_event,
             events_jsonl=events_jsonl,
             cancel_event=cancel_event,
@@ -499,7 +606,6 @@ __all__ = [
     "job_events",
     "job_events_path",
     "job_state_path",
-    "job_status",
     "jobs_dir",
     "list_bundle_dirs",
     "list_inputs",
@@ -512,6 +618,5 @@ __all__ = [
     "run_bundle_job",
     "run_image_job",
     "run_job",
-    "run_video",
     "save_job_state",
 ]

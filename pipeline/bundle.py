@@ -10,18 +10,28 @@ from pathlib import Path
 from typing import Any
 
 from pipeline import PIPELINE_VERSION
-from pipeline.errors import PipelineCancelled, check_cancelled
+from pipeline.config import DEFAULT_MAX_WORKERS
+from pipeline.errors import (
+    FatalError,
+    PipelineCancelled,
+    ValidationRepairError,
+    check_cancelled,
+    is_retryable,
+)
 from pipeline.events import EventCallback, Reporter
 from pipeline.images import (
     analyze_image,
     dedupe_image_records,
+    file_sha256,
     image_slug,
     list_images,
     make_image_record,
 )
-from pipeline.naming import DEFAULT_SLUG_MAX_LENGTH, OutputNamer
+from pipeline.naming import DEFAULT_SLUG_MAX_LENGTH, OutputNamer, output_lock
 from pipeline.opencode import extract_json_object, invoke_opencode
+from pipeline.parallel import run_ordered
 from pipeline.prompts import build_bundle_agent_prompt
+from pipeline.workspace import bundle_work_dir
 from pipeline.render_md import render_bundle_markdown, render_note_trajectory_md
 from pipeline.schema import SUPPORTED_LANGUAGES, normalize_category
 
@@ -184,6 +194,7 @@ def run_bundle_job(
     force_rechunk: bool = False,
     filename_mode: str = "content",
     slug_max_length: int = DEFAULT_SLUG_MAX_LENGTH,
+    max_workers: int = DEFAULT_MAX_WORKERS,
     reporter: Reporter | None = None,
     emit: EventCallback | None = None,
     events_jsonl: bool = False,
@@ -198,7 +209,7 @@ def run_bundle_job(
     language = output_language if output_language in SUPPORTED_LANGUAGES else "en"
     work_root = Path(work_root)
     output_root = Path(output_root)
-    container_dir = work_root / name
+    container_dir = bundle_work_dir(work_root, name)
     container_dir.mkdir(parents=True, exist_ok=True)
     output_root.mkdir(parents=True, exist_ok=True)
 
@@ -246,7 +257,7 @@ def run_bundle_job(
         uncertainties: list[str] = []
         kept_sources = [str(record["source"]) for record in kept]
 
-        for record in kept:
+        def _analyze_record(record: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
             check_cancelled(cancel_event, f"before {record['source']}")
             item_dir = container_dir / "items" / image_slug(record)
             result = analyze_image(
@@ -262,6 +273,10 @@ def run_bundle_job(
                 reporter=reporter,
                 cancel_event=cancel_event,
             )
+            return record, result
+
+        pass1_results = run_ordered(kept, _analyze_record, max_workers=max_workers, cancel_event=cancel_event)
+        for record, result in pass1_results:
             items = result["items"]
             pass1_items.extend(items)
             for item in items:
@@ -415,14 +430,18 @@ def run_bundle_job(
                             workdir=Path.cwd(),
                             model=model,
                             attach=attach,
+                            cancel_event=cancel_event,
                         )
                         (container_dir / f"bundle_raw_attempt_{attempt}.txt").write_text(raw, encoding="utf-8")
                         parsed = extract_json_object(raw)
-                        bundle_result = validate_bundle_response(
-                            parsed,
-                            valid_sources=kept_sources,
-                            output_language=language,
-                        )
+                        try:
+                            bundle_result = validate_bundle_response(
+                                parsed,
+                                valid_sources=kept_sources,
+                                output_language=language,
+                            )
+                        except ValueError as exc:
+                            raise ValidationRepairError(str(exc)) from exc
                         result_file.write_text(json.dumps(bundle_result, ensure_ascii=False, indent=2), encoding="utf-8")
                         cache_meta = {
                             "cache_version": BUNDLE_CACHE_VERSION,
@@ -446,9 +465,11 @@ def run_bundle_job(
                             cache_hit=False,
                         )
                         break
-                    except (FileNotFoundError, PipelineCancelled):
+                    except (FileNotFoundError, PipelineCancelled, FatalError):
                         raise
                     except Exception as exc:
+                        if not is_retryable(exc):
+                            raise
                         last_err = str(exc)
                         reporter.log(
                             f"[bundle] {name}: merge attempt {attempt + 1} failed: {last_err}",
@@ -508,14 +529,32 @@ def run_bundle_job(
             "sources": kept_sources,
             "bundle_name": name,
         }
-        namer = OutputNamer(work_root, output_root, mode=filename_mode, max_length=slug_max_length)
-        source_key = f"bundle:{bundle_dir.resolve()}"
-        output_filename = namer.allocate(
-            source_key=source_key,
-            title=final_bundle["title"],
-            fallback_stem=name,
-        )
-        output_path = output_root / output_filename
+        markdown = render_bundle_markdown(final_bundle, sources=kept_sources, language=language)
+        digest = hashlib.sha256()
+        for image_path in image_paths:
+            rel = image_path.relative_to(bundle_dir).as_posix()
+            digest.update(rel.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(file_sha256(image_path).encode("ascii"))
+            digest.update(b"\n")
+        content_key = digest.hexdigest()
+        with output_lock():
+            namer = OutputNamer(work_root, output_root, mode=filename_mode, max_length=slug_max_length)
+            source_key = f"bundle:{content_key}"
+            output_filename = namer.allocate(
+                source_key=source_key,
+                title=final_bundle["title"],
+                fallback_stem=name,
+            )
+            output_path = output_root / output_filename
+            output_path.write_text(markdown, encoding="utf-8")
+            cleanup = namer.commit(
+                source_key=source_key,
+                filename=output_filename,
+                title=final_bundle["title"],
+                kind="image_bundle",
+                markdown=markdown,
+            )
         trajectory["filename_mode"] = namer.mode
         trajectory["output_file"] = output_filename
         trajectory["output_slug"] = output_path.stem
@@ -530,15 +569,6 @@ def run_bundle_job(
             encoding="utf-8",
         )
 
-        markdown = render_bundle_markdown(final_bundle, sources=kept_sources, language=language)
-        output_path.write_text(markdown, encoding="utf-8")
-        cleanup = namer.commit(
-            source_key=source_key,
-            filename=output_filename,
-            title=final_bundle["title"],
-            kind="image_bundle",
-            markdown=markdown,
-        )
         if cleanup["previous_filename"] and cleanup["previous_filename"].lower() != output_filename.lower():
             reporter.event(
                 "output_renamed",

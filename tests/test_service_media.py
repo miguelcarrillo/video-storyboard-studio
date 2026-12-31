@@ -15,7 +15,7 @@ from pipeline.service import (
     BundleJobRequest,
     ImageJobRequest,
     job_events,
-    job_status,
+    load_job_state,
     list_bundle_dirs,
     list_inputs,
     run_bundle_job,
@@ -104,7 +104,7 @@ class ServiceMediaTests(unittest.TestCase):
         self.assertEqual(result["kind"], "image_note")
         self.assertEqual(result["items"], 1)
         self.assertTrue(Path(result["md_path"]).exists())
-        state = job_status(self.work, "img-job-1")
+        state = load_job_state(self.work, "img-job-1")
         self.assertEqual(state["status"], "completed")
         self.assertEqual(state["kind"], "image_note")
         self.assertEqual(state["md_path"], result["md_path"])
@@ -131,14 +131,14 @@ class ServiceMediaTests(unittest.TestCase):
         with mock.patch.object(images, "invoke_opencode", lambda *a, **k: self.fail("no call")):
             with self.assertRaises(bs.PipelineCancelled):
                 run_image_job(request, job_id="img-cancel-1", cancel_event=cancel)
-        state = job_status(self.work, "img-cancel-1")
+        state = load_job_state(self.work, "img-cancel-1")
         self.assertEqual(state["status"], "cancelled")
         self.assertEqual(job_events(self.work, "img-cancel-1")[-1]["event"], "job_cancelled")
 
         with mock.patch.object(images, "invoke_opencode", lambda *a, **k: "bad"):
             with self.assertRaises(RuntimeError):
                 run_image_job(request, job_id="img-fail-1")
-        state = job_status(self.work, "img-fail-1")
+        state = load_job_state(self.work, "img-fail-1")
         self.assertEqual(state["status"], "failed")
         self.assertIn("Failed to analyze image", state["error"])
         events = job_events(self.work, "img-fail-1")
@@ -156,12 +156,12 @@ class ServiceMediaTests(unittest.TestCase):
         )
         calls = []
 
-        def fake_image(prompt, run_dir, workdir, model, attach):
+        def fake_image(prompt, run_dir, workdir, model, attach, **kwargs):
             calls.append("image")
             payload = json.loads(prompt.split("INPUT DATA:\n", 1)[1])
             return image_payload(payload["source_name"])
 
-        def fake_bundle(prompt, run_dir, workdir, model, attach):
+        def fake_bundle(prompt, run_dir, workdir, model, attach, **kwargs):
             calls.append("bundle")
             payload = json.loads(prompt.split("INPUT DATA:\n", 1)[1])
             return bundle_payload(payload["sources"][:2])
@@ -175,13 +175,13 @@ class ServiceMediaTests(unittest.TestCase):
         self.assertEqual(result["items"], 1)
         self.assertEqual(calls, ["image", "image", "bundle"])
         self.assertTrue(Path(result["md_path"]).exists())
-        state = job_status(self.work, "bundle-job-1")
+        state = load_job_state(self.work, "bundle-job-1")
         self.assertEqual(state["status"], "completed")
         self.assertEqual(state["kind"], "image_bundle")
         self.assertEqual(state["md_path"], result["md_path"])
         self.assertEqual(state["items"], 1)
-        self.assertEqual(state["storyboard_path"], str(self.work / "bundle" / "bundle.json"))
-        self.assertEqual(state["trajectory_path"], str(self.work / "bundle" / "trajectory.json"))
+        self.assertEqual(state["storyboard_path"], str(self.work / "bundles" / "bundle" / "bundle.json"))
+        self.assertEqual(state["trajectory_path"], str(self.work / "bundles" / "bundle" / "trajectory.json"))
         events = job_events(self.work, "bundle-job-1")
         self.assertEqual(events, received)
         self.assertEqual(events[-1]["event"], "job_completed")
@@ -200,7 +200,7 @@ class ServiceMediaTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             run_bundle_job(request, job_id="bundle-fail-1")
-        state = job_status(self.work, "bundle-fail-1")
+        state = load_job_state(self.work, "bundle-fail-1")
         self.assertEqual(state["status"], "failed")
         self.assertIn("No images found", state["error"])
 

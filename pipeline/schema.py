@@ -1,6 +1,6 @@
 """Canonical normalized item schema shared by video moments and future image notes.
 
-This module intentionally has no imports from ``build_storyboard`` so it can be
+This module intentionally has no imports from ``pipeline.video`` so it can be
 used by UI adapters, batch bundling (M2), and wiki synthesis (M3) without pulling
 in media/whisper dependencies.
 """
@@ -45,8 +45,6 @@ NORMALIZED_ITEM_FIELDS = (
     "language",
     "tags",
 )
-
-REQUIRED_FIELDS = ("schema_version", "kind", "source", "category", "title", "summary")
 
 # Bundle document contract produced by M2 pass-2 synthesis (pipeline/bundle.py).
 BUNDLE_ITEM_FIELDS = (

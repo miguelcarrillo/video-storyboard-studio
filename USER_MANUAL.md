@@ -37,7 +37,7 @@ M4 adds **domain context, tiered memory, staged skills with human approval, and 
 * **Per-image note (`output/<title-slug>.md`)**: YAML frontmatter with `source`, `captured_at`, `category` (primary item category), optional `categories` when an image yields multiple categories, `tags`, `kind: "image_note"`, `schema_version`, `generated_by`. Body: note title, concise summary, optional bullet sub-points (one section per item when multiple items were extracted).
 * **Bundle guide (`output/<bundle-title-slug>.md`)**: frontmatter `title`, `sources`, `categories`, `tags`, `kind: "bundle"`, `schema_version`, `generated_by`. Body: title, overview, category sections in logical order (`Concept` → `Definition` → `Process/Workflow` → `Instructions` → `Comparison` → `Pitfall` → `Reference/Bibliography` → `Diagram`), merged items with `*Sources: ...*` lines.
 * **Content-based filenames (default `--filename-mode content`)**: image notes and bundle guides are named from the generated title using a lowercase ASCII hyphenated slug (accents stripped), capped by `--slug-max-length` (80). Example: title `Rol del Design Engineer: puente entre diseño y desarrollo` → `output\rol-del-design-engineer-puente-entre-diseno-y-desarrollo.md`. Source identity remains in frontmatter `source`. `--filename-mode source` restores legacy stem filenames (`IMG_8126_cropped.md`). Video HTML always remains `<video-stem>.html`.
-* `work\_outputs.json` tracks output filename ownership per source (image/bundle), adds deterministic `-2`, `-3` suffixes on title collisions, and protects unindexed existing files in content mode. When a title changes on rerun, a previously generated unmodified file is removed; a user-modified file is left untouched and an `output_renamed` event is logged.
+* `work\_outputs.json` tracks output filename ownership keyed by content hash (`image:<sha256>` / `bundle:<tree-sha256>`, with `output_root` relative to `work/`), adds deterministic `-2`, `-3` suffixes on title collisions, and protects unindexed existing files in content mode. When a title changes on rerun, a previously generated unmodified file is removed; a user-modified file is left untouched and an `output_renamed` event is logged.
 * `--output-language es` localizes prompts, note content, and bundle category headings (frontmatter keys/category enum values remain canonical English).
 * M2 bundles are images-only and Markdown-only; HTML bundle output is deferred. Loose top-level images/videos are always processed individually; video files inside bundle subfolders are ignored with a warning.
 
@@ -46,9 +46,9 @@ M4 adds **domain context, tiered memory, staged skills with human approval, and 
 * **Atomic note (`domains/<domain>/wiki/<Note Title>.md`)**: YAML frontmatter `title`, `kind: "wiki_note"`, `domain`, `category`, `tags`, `summary`, `sources`, `storyboards`, `schema_version`, `generated_by`, `updated_at`. Body: title, summary, `## Key Points` bullets, `## Related` valid reciprocal `[[Note Title]]` wikilinks, `## Sources` with `[Open Visual Storyboard](../storyboards/<stem>.html)` (videos) and processed source labels.
 * **Map of Content (`domains/<domain>/wiki/MOC - <tag>.md`)**: generated when a topic tag reaches `--moc-min-notes` (default 5) generated notes; frontmatter `kind: "moc"`, `topic`; body lists `[[Note Title]]` links. MOCs are excluded from note counts and related-link scoring.
 * **Companion storyboards (`domains/<domain>/storyboards/<stem>.html`)**: videos processed from inbox are rendered with frames copied to `storyboards/assets/<stem>/`; HTML gains a `#wiki-links` section linking back to generated wiki notes.
-* **Hidden provenance (`work/_logs/<item>/`)**: `trajectory.json`, extraction `events.jsonl`, `run.json` (status/domain/wiki notes/archive path), plus the normal per-item pipeline working files; the Obsidian vault stays clean.
+* **Hidden provenance (`work/_logs/<kind>/<item>/`)**: `trajectory.json`, extraction `events.jsonl`, `run.json` (status/domain/wiki notes/archive path), plus the normal per-item pipeline working files; the Obsidian vault stays clean.
 * **Archive (`processed/<domain>/...`)**: completed raw files/folders are moved preserving relative paths; modified reruns preserve older versions with `-<hash8>` suffixes, and byte-identical re-drops are deduplicated. `--no-archive` leaves raw inputs in `inbox/`.
-* **Idempotent state (`state.json`)**: content hashes + source paths + resolved domains + produced note titles/storyboards; unchanged completed items are skipped with zero duplicates. `--force` reprocesses anyway.
+* **Idempotent state (`state.json`)**: keyed by content hash (`<kind>:<sha256>` / `<kind>:<tree-sha256>`) with source paths, resolved domains, produced note titles/storyboards and logs; renames/moves keep the record, unchanged completed items are skipped with zero duplicates, and an exclusive `work/_inbox.lock` rejects concurrent runs. `--force` reprocesses anyway.
 
 ### Generated Context, Memory & Skill Output (M4)
 
@@ -88,29 +88,32 @@ video-storyboard-studio/
 │   └── bundle_final.md          # Bundle pass-2 merge prompt
 ├── system-design/               # Design tokens, embedded font, component kit
 ├── pipeline/                    # Headless core:
-│   ├── events.py / service.py / schema.py / images.py / bundle.py
-│   ├── naming.py / render_md.py / prompts.py / opencode.py / errors.py
+│   ├── video.py / cli.py / config.py              # Video core, CLI orchestration, PipelineConfig
+│   ├── events.py / errors.py / opencode.py        # Events/EVENT_NAMES, error taxonomy, Popen runner
+│   ├── parallel.py / workspace.py                 # Bounded workers, kind-namespaced work dirs
+│   ├── service.py / schema.py / images.py / bundle.py
+│   ├── naming.py / render_md.py / prompts.py / kb_publish.py
 │   ├── inbox.py + inbox_cli.py / wiki.py          # M3 inbox + wiki
 │   ├── context.py + context_cli.py / skills.py / bridges.py  # M4 context/memory/skills/bridges
 │   └── tui.py + __main__.py     # Textual TUI + `python -m pipeline` dispatcher
 ├── work/
-│   ├── <video_stem>/            # Video artifacts (audio, transcript, frames, chunks, storyboard, trajectory)
-│   ├── <image_stem>/            # Standalone image: items/<slug>/, items.json, trajectory.json/.md
-│   ├── <bundle_name>/           # Bundle: items/<slug>/, items_pass1.json, bundle.json, bundle_result.json, bundle_meta.json, trajectory.json/.md
-│   ├── _logs/                   # Run/dedupe logs; M3 inbox provenance under _logs/<item>/
-│   └── _jobs/                   # Service-layer job state (json) + event history (events.jsonl)
-├── work/_outputs.json           # Output filename ownership/hash index for images/bundles
+│   ├── videos/<video_stem>/     # Video artifacts (audio, transcript, frames, chunks, storyboard, trajectory)
+│   ├── images/<image_stem>/     # Standalone image: items/<slug>/, items.json, trajectory.json/.md
+│   ├── bundles/<bundle_name>/   # Bundle: items/<slug>/, items_pass1.json, bundle.json, bundle_result.json, bundle_meta.json, trajectory.json/.md
+│   ├── _logs/<kind>/<item>/     # Run/dedupe logs; M3 inbox provenance
+│   ├── _jobs/                   # Service-layer job state (json) + event history (events.jsonl)
+│   └── _inbox.lock              # Exclusive lock while an inbox run is active
+├── work/_outputs.json           # Content-hash keyed output filename ownership/hash index
 ├── output/
 │   ├── <video_stem>.html        # Final clean two-column interactive storyboard (source-stem named)
 │   ├── <title-slug>.md          # Clean per-image note (or <image_stem>.md with --filename-mode source)
 │   └── <bundle-title-slug>.md   # Clean merged bundle guide (or <subfolder-name>.md with source mode)
-├── build_storyboard.py          # Main end-to-end hybrid pipeline script
+├── build_storyboard.py          # Thin backwards-compatible CLI shim (core in pipeline/)
 ├── serve_opencode.ps1           # Helper to run persistent local OpenCode server
 ├── grade_helper.py              # Evaluation grading CLI helper
 ├── prep_inputs.py               # Shared preprocessing utility (audio/frames/transcript)
-├── run_agent.py                 # Legacy direct-write OpenCode agent runner
 ├── tests/                       # Offline unit/integration tests
-├── pipeline/SCHEMA.md           # Normalized item, bundle, wiki, memory/context/skill contracts
+├── pipeline/SCHEMA.md           # Normalized item, bundle, wiki, job/state, event & category contracts
 └── requirements.txt             # Python dependencies
 ```
 
@@ -366,7 +369,7 @@ python -m pipeline inbox --no-archive
 What happens:
 1. **Discovery + hashing** — Supported videos/images and image-bundle folders are discovered; files use SHA-256 and bundle folders use a deterministic tree hash. `state.json` skips completed items with an unchanged hash, and reprocesses new or modified items in place (no duplicate wiki notes).
 2. **Domain routing** — `inbox/<domain>/...` routes explicitly. Loose `inbox/` files and `inbox/unclassified/...` are scored against domain names/descriptions/keywords in `shared/CONTEXT_INDEX.md` (filename/explicit path first, then extracted titles, summaries and tags); unmatched items fall back to `--default-domain` (`unclassified` by default).
-3. **Extraction** — Videos reuse the full storyboard pipeline (ffmpeg/Whisper/chunking/OpenCode); images reuse per-image vision extraction; folders reuse two-pass bundle synthesis. All artifacts live under hidden provenance `work\_logs\<item>\` (`trajectory.json`, extraction `events.jsonl`, `run.json`, staging output/work files).
+3. **Extraction** — Videos reuse the full storyboard pipeline (ffmpeg/Whisper/chunking/OpenCode); images reuse per-image vision extraction; folders reuse two-pass bundle synthesis. All artifacts live under hidden provenance `work\_logs\<kind>\<item>\` (`trajectory.json`, extraction `events.jsonl`, `run.json`, staging output/work files).
 4. **Wiki synthesis** — Each extracted takeaway becomes/updates an atomic note `domains\<domain>\wiki\<Note Title>.md` (sanitized title used as filename so `[[wikilinks]]` resolve without aliases). Same-title updates union tags/key points/sources/storyboards; colliding user-authored notes are preserved and generated notes receive a numbered title like `Title (2)`.
 5. **Linking + MOC** — Generated notes in the same domain are scored by shared tags and title tokens; valid reciprocal links appear under `## Related`. When a tag appears on at least `--moc-min-notes` (5) generated notes, `MOC - <tag>.md` indexes them (excluded from note counts and related links). User notes remain valid link targets and are never rewritten.
 6. **Companion storyboards** — Videos render to `domains\<domain>\storyboards\<stem>.html` with frames under `storyboards\assets\<stem>\`; wiki notes link `[Open Visual Storyboard](../storyboards/<stem>.html)` and the HTML gets a `#wiki-links` backlink section.
@@ -382,7 +385,7 @@ schtasks /Create /TN "StoryboardInbox" /SC HOUR 1 /F /TR "powershell -NoProfile 
 Inbox CLI reference (`python -m pipeline inbox`):
 - `--root` (default `.`), `--inbox-dir` (`inbox`), `--processed-dir` (`processed`), `--domains-dir` (`domains`), `--shared-dir` (`shared`), `--work-dir` (`work`), `--state-file` (`state.json`); relative paths resolve under `--root` (absolute paths are used as-is).
 - `--init`, `--domain` (repeatable for starter index), `--dry-run`, `--force`, `--no-archive`, `--moc-min-notes` (5), `--default-domain` (`unclassified`).
-- Extraction flags mirror the main CLI: `--prompt-file`, `--image-prompt-file`, `--bundle-prompt-file`, `--excluded-dir`, `--output-language`, `--model`, `--attach`, `--whisper-model`, `--device`, `--sample-fps`, `--hash-threshold`, `--max-width`, `--skip-prep`, `--chunk-mode`, `--chunk-threshold-seconds`, `--chunk-seconds`, `--chunk-overlap-seconds`, `--max-retries`, `--force-rechunk`, `--filename-mode`, `--slug-max-length`, `--quiet`, `--events-jsonl`.
+- Extraction flags mirror the main CLI: `--prompt-file`, `--image-prompt-file`, `--bundle-prompt-file`, `--excluded-dir`, `--output-language`, `--model`, `--attach`, `--whisper-model`, `--device`, `--sample-fps`, `--hash-threshold`, `--max-width`, `--skip-prep`, `--chunk-mode`, `--chunk-threshold-seconds`, `--chunk-seconds`, `--chunk-overlap-seconds`, `--max-retries`, `--max-workers`, `--force-rechunk`, `--filename-mode`, `--slug-max-length`, `--quiet`, `--events-jsonl`.
 
 ### Scenario J: Domain Context, Memory, Skills & Cross-Tool Bridges (`python -m pipeline context`)
 
@@ -475,6 +478,8 @@ Behavior:
 | `--chunk-seconds` | `600.0` | Window size (`10 min`) per chunk |
 | `--chunk-overlap-seconds` | `20.0` | Overlap between consecutive windows to catch boundary concepts |
 | `--output-language` / `--language` | `en` | Output language for storyboard text and HTML labels: `en` or `es` |
+| `--max-retries` | `2` | Retries after retryable OpenCode failures or model validation errors (programming errors are not retried) |
+| `--max-workers` | `4` | Bounded worker pool for loose images, bundle pass 1 and time-window chunks |
 | `--force-rechunk` | `False` | Ignore cached video chunks, image pass-1 results, and bundle pass-2 results |
 | `--model` | `None` | Optional OpenCode model override |
 | `--attach` / `--server` | `None` | URL of running `opencode serve` instance (e.g., `http://127.0.0.1:4096`) |
@@ -487,12 +492,12 @@ Behavior:
 
 For UI integrations (Textual TUI, local web UI, inbox automation), the same pipeline is available without parsing human log text:
 
-* **`--events-jsonl`** prints one JSON object per line on stdout with `event`, `ts`, and fields such as `kind`, `video_file`/`source`/`bundle`, `chunk`, `attempt`, `items`, `moments`, `html_path`/`md_path`, `error`. Video lifecycle events include `run_started`, `prep_reused`/`prep_started`/`prep_completed`, `single_shot_attempt`/`single_shot_completed`/`single_shot_failed`, `chunk_plan`, `chunk_reused`/`chunk_cache_stale`/`chunk_attempt`/`chunk_attempt_failed`/`chunk_completed`, `fallback_to_chunking`, `artifacts_written`, `run_completed`, `run_cancelled`, and `run_failed`. Image/bundle flows add `image_prepare_started`/`image_prepare_completed`, `image_extraction_attempt`/`image_extraction_completed`/`image_extraction_failed`, `image_reused`/`image_cache_stale`/`image_cache_invalid`, `image_duplicate_skipped`, `bundle_plan`, `bundle_pass1_item_done`/`bundle_pass1_completed`, `bundle_pass2_attempt`/`bundle_pass2_completed`/`bundle_pass2_failed`, `bundle_reused`/`bundle_cache_stale`, `bundle_no_items`, `bundle_unsupported_input`, plus the common `artifacts_written`/`run_completed`/`run_cancelled`/`run_failed`.
-* **`pipeline/service.py`** exposes `VideoJobRequest` (`run_job`/`run_video`), `ImageJobRequest` (`run_image_job`), `BundleJobRequest` (`run_bundle_job`), `list_inputs`, `list_bundle_dirs`, `list_prepared_work`, `job_status`, `list_jobs`, `job_events`, and `cancel_event` support (threading.Event, checked between chunks/images/passes; completed caches remain resumable). Job state is stored in `work/_jobs/<job_id>.json` and event history in `work/_jobs/<job_id>.events.jsonl`. Returned results include `job_id` and output paths (`html_path` or `md_path`, `bundle_json_path`, `trajectory_path`). Service runners accept `quiet=True` to suppress human/JSONL stdout while still delivering events to `emit` callbacks (used by the TUI).
+* **`--events-jsonl`** prints one UTF-8 JSON object per line on stdout with `event`, `ts`, and payload fields such as `kind`, `video_file`/`source`/`bundle`, `chunk`, `attempt`, `items`, `moments`, `html_path`/`md_path`, `error`. The canonical event vocabulary is `pipeline/events.py::EVENT_NAMES`, fully documented in the Event vocabulary table in `pipeline/SCHEMA.md` and checked by `tests/test_contracts.py`. (A Windows shell redirect `> events.jsonl` may create a UTF-16LE file; that is a shell artifact — the pipeline itself writes UTF-8 JSONL.)
+* **`pipeline/service.py`** exposes `VideoJobRequest`, `ImageJobRequest`, `BundleJobRequest` (with `from_config` sharing `PipelineConfig`), `run_job`, `run_image_job`, `run_bundle_job`, `list_inputs`, `list_bundle_dirs`, `list_prepared_work`, `load_job_state`, `list_jobs`, `job_events`, and `cancel_event` support (threading.Event; checked between chunks/images/passes and kills an active OpenCode subprocess; completed caches remain resumable). Job state is stored in `work/_jobs/<job_id>.json` and event history in `work/_jobs/<job_id>.events.jsonl`. Returned results include `job_id` and output paths (`html_path` or `md_path`, `bundle_json_path`, `trajectory_path`). Service runners accept `quiet=True` to suppress human/JSONL stdout while still delivering events to `emit` callbacks (used by the TUI).
 * **`pipeline/schema.py`** defines the versioned normalized item contract shared by video moments and `image_note` items (`kind`, `source`, `summary`, `sub_points`, `timestamp`, `seconds`, `captured_at`, `asset`, `language`, `tags`, ...) plus the bundle document contract (`BUNDLE_ITEM_FIELDS`/`BUNDLE_DOCUMENT_FIELDS`). See `pipeline/SCHEMA.md`.
 * **`pipeline/inbox.py` + `pipeline/inbox_cli.py`** expose `InboxRequest`, `process_inbox(request, emit=..., cancel_event=...)`, `discover_inbox_items`, `classify_domain`, `load_context_index`, `load_state`/`save_state`, `init_hub`, and `move_to_archive`. Events include inbox item lifecycle, routing, wiki writes, sync, completion and failure; `cancel_event` is checked between items and forwarded into extraction pipelines. `python -m pipeline inbox` is the scheduler-friendly CLI.
 * **`pipeline/wiki.py`** exposes `WikiStore` (`upsert_note`, `rebuild_links`, `update_mocs`, `sync`, `list_notes`, `list_all_notes`), `parse_wiki_note`, `render_wiki_note`/`render_moc_note`, and `inject_storyboard_wiki_links`. It is deterministic/local so wiki updates are idempotent and versionable.
-* **`pipeline/context.py` + `pipeline/context_cli.py`** expose `load_memory`, `save_memory`, `add_memory_entry`, `remove_memory_entry`, `sync_memory_from_wiki`, `render_context_markdown`, `render_memory_markdown`, `sync_domain_context`, `sync_domains`, and `memory_for_prompt`. `python -m pipeline context` provides `init`, `sync`, `memory add/list/remove`, `skills list/sync/approve/reject`, `bridge`, `bridges`.
+* **`pipeline/context.py` + `pipeline/context_cli.py`** expose `load_memory`, `save_memory`, `add_memory_entry`, `remove_memory_entry`, `sync_memory_from_wiki`, `render_context_markdown`, `render_memory_markdown`, `sync_domain_context`, and `sync_domains`. `python -m pipeline context` provides `init`, `sync`, `memory add/list/remove`, `skills list/sync/approve/reject`, `bridge`, `bridges`.
 * **`pipeline/skills.py`** exposes `detect_skill_candidates`, `sync_skills`, `list_skills`, `parse_skill`, `promote_skill` (approve), `reject_skill`, and skill path helpers. Active skills live at `domains/<domain>/skills/<slug>/SKILL.md`; staged/rejected live under `_staging/` and `_rejected/`.
 * **`pipeline/bridges.py`** exposes `render_bridge(target, domain=..., hub_root=...)`, `write_bridge`, `write_bridge_templates`, and `BRIDGE_TARGETS` (`opencode`, `claude`, `gemini`, `generic`).
 
@@ -501,11 +506,11 @@ For UI integrations (Textual TUI, local web UI, inbox automation), the same pipe
 ## 6. Troubleshooting Quick Reference
 
 * **`ModuleNotFoundError: No module named 'imagehash'`:** You launched the script with a Python that is not the project virtual environment. Use `.\.venv\Scripts\python.exe build_storyboard.py ...` or activate `.venv` first.
-* **`FileNotFoundError` in `grade_helper.py`:** `build_storyboard.py` names `work\<stem>` after the exact video filename without extension. Check folder names via `Get-ChildItem .\work -Directory | Select-Object -ExpandProperty Name` and pass `--video-stem` in quotes.
+* **`FileNotFoundError` in `grade_helper.py`:** Video work dirs live at `work\videos\<stem>` (legacy `work\<stem>` caches are reused). Check folder names via `Get-ChildItem .\work\videos -Directory | Select-Object -ExpandProperty Name` and pass `--video-stem` in quotes.
 * **`UnauthorizedError: Authentication required` with `--attach`:** Export `$env:OPENCODE_PASSWORD` in the same PowerShell session before running `build_storyboard.py`, or omit `--attach` to run standalone.
 * **Too many or too few candidate frames:** Inspect `work\<stem>\candidate_frames.json`. Increase `--hash-threshold` (e.g., `7`–`9`) or lower `--sample-fps` (e.g., `0.5`) if near-duplicate frames flood the folder; lower `--hash-threshold` (`3`–`4`) if fast slide transitions are missed.
 * **Chunk cache confusion:** Check `work\<stem>\chunks\*.meta.json` for the fingerprint, language, model, and window each chunk was generated with. Use `--force-rechunk` to rebuild from scratch.
-* **Image extraction / bundle cache confusion:** Per-image caches live in `work\<stem-or-bundle>\items\<slug>\meta.json`; bundle pass-2 cache lives in `work\<bundle>\bundle_meta.json`. Fingerprints cover prompt, language, model, image bytes, `--max-width` (images), and bundle pass-1 items/sources (pass 2). Use `--force-rechunk` to ignore matching caches.
+* **Image extraction / bundle cache confusion:** Per-image caches live in `work\images\<stem>\items\<slug>\meta.json` or `work\bundles\<bundle>\items\<slug>\meta.json`; bundle pass-2 cache lives in `work\bundles\<bundle>\bundle_meta.json`. Legacy flat cache dirs are reused automatically. Fingerprints cover prompt, language, model, image bytes, `--max-width` (images), and bundle pass-1 items/sources (pass 2). Use `--force-rechunk` to ignore matching caches.
 * **Output filename looks wrong / old filename remains:** Default `--filename-mode content` names `.md` outputs from generated titles; pass `--filename-mode source` for legacy stems (`IMG_8126_cropped.md`). Title collisions add `-2`, `-3` via `work\_outputs.json`. If a title changes, an unmodified old generated file is removed; if you edited it, it is left in place with an `output_renamed` event (`kept_modified_previous: true`). Video HTML output is unchanged (source stem).
 * **`Missing image prompt file` or `Missing bundle prompt file`:** Image/bundle extraction uses `--image-prompt-file` (`prompts\screenshot_final.md`) and `--bundle-prompt-file` (`prompts\bundle_final.md`) — separate from the video `--prompt-file` (`prompts\agent_final.md`).
 * **Bundle warnings about video files:** M2 bundles are images-only. Video files inside bundle subfolders are skipped with an `bundle_unsupported_input` event/warning; loose top-level videos still process normally as HTML storyboards.

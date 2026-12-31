@@ -284,7 +284,7 @@ class AnalyzeImageTests(unittest.TestCase):
             {"category": "Pitfall", "title": "Missing env var", "summary": "Auth fails when the key is unset.", "sub_points": [], "tags": ["auth"], "selection_rationale": "r2"},
         ])
 
-        def fake_invoke(prompt, run_dir, workdir, model, attach):
+        def fake_invoke(prompt, run_dir, workdir, model, attach, **kwargs):
             calls.append(prompt)
             return response
 
@@ -347,7 +347,7 @@ class AnalyzeImageTests(unittest.TestCase):
     def test_analyze_image_retries_and_fails_cleanly(self):
         calls = []
 
-        def flaky(prompt, run_dir, workdir, model, attach):
+        def flaky(prompt, run_dir, workdir, model, attach, **kwargs):
             calls.append(prompt)
             if len(calls) == 1:
                 return "not json"
@@ -422,7 +422,7 @@ class ProcessImageTests(unittest.TestCase):
         self.assertIn('source: "two.png"', md)
         self.assertIn("# Caching overview", md)
         self.assertIn("Serve repeated reads from memory.", md)
-        work_dir = self.work / "two"
+        work_dir = self.work / "images" / "two"
         self.assertTrue((work_dir / "items.json").exists())
         self.assertTrue((work_dir / "trajectory.json").exists())
         self.assertTrue((work_dir / "trajectory.md").exists())
@@ -467,7 +467,7 @@ class ProcessImageTests(unittest.TestCase):
         events = []
         calls = []
 
-        def fake_invoke(prompt, run_dir, workdir, model, attach):
+        def fake_invoke(prompt, run_dir, workdir, model, attach, **kwargs):
             calls.append(prompt)
             return image_response()
 
@@ -501,7 +501,7 @@ class ProcessImageTests(unittest.TestCase):
         self.assertEqual(len(dup_events), 1)
         self.assertEqual(dup_events[0]["source"], "one_dup.png")
         self.assertEqual(dup_events[0]["duplicate_of"], "one.png")
-        dedupe_log = self.work / "_logs" / "image_dedupe.json"
+        dedupe_log = self.work / "_logs" / "images" / "image_dedupe.json"
         self.assertTrue(dedupe_log.exists())
         logged = json.loads(dedupe_log.read_text(encoding="utf-8"))
         self.assertEqual(logged["kept"], ["one.png", "two.png"])
@@ -526,8 +526,8 @@ class ProcessImageTests(unittest.TestCase):
         self.assertTrue((out_dir / "setup-guide-2.md").exists())
         self.assertFalse((out_dir / "one.md").exists())
         self.assertFalse((out_dir / "one_dup.md").exists())
-        self.assertTrue((work_dir / "one" / "trajectory.json").exists())
-        traj = json.loads((work_dir / "one" / "trajectory.json").read_text(encoding="utf-8"))
+        self.assertTrue((work_dir / "images" / "one" / "trajectory.json").exists())
+        traj = json.loads((work_dir / "images" / "one" / "trajectory.json").read_text(encoding="utf-8"))
         self.assertEqual(traj["output_file"], "setup-guide.md")
 
     def test_cli_source_filename_mode_and_slug_length(self):
@@ -547,7 +547,7 @@ class ProcessImageTests(unittest.TestCase):
         self.assertTrue((out_dir / "one.md").exists())
         self.assertTrue((out_dir / "two.md").exists())
         self.assertFalse((out_dir / "setup-guide.md").exists())
-        traj = json.loads((work_dir / "one" / "trajectory.json").read_text(encoding="utf-8"))
+        traj = json.loads((work_dir / "images" / "one" / "trajectory.json").read_text(encoding="utf-8"))
         self.assertEqual(traj["filename_mode"], "source")
         self.assertEqual(traj["output_file"], "one.md")
 
