@@ -1,4 +1,4 @@
-"""Run pipeline front ends: TUI, inbox processor, and M4 context tools."""
+"""Run pipeline front ends: TUI, inbox processor, M4 context tools, and KB publish."""
 
 from __future__ import annotations
 
@@ -8,8 +8,10 @@ USAGE = (
     "Usage: python -m pipeline tui\n"
     "       python -m pipeline inbox [options]\n"
     "       python -m pipeline context <init|sync|memory|skills|bridge|bridges> [options]\n"
+    "       python -m pipeline kb-publish [options]\n"
     "       python -m pipeline inbox --help\n"
-    "       python -m pipeline context --help"
+    "       python -m pipeline context --help\n"
+    "       python -m pipeline kb-publish --help"
 )
 
 
@@ -34,6 +36,9 @@ def main() -> None:
     if args[0] == "context":
         from pipeline.context_cli import main as context_main
         raise SystemExit(context_main(args[1:]))
+    if args[0] == "kb-publish":
+        from pipeline.kb_publish import main as kb_publish_main
+        raise SystemExit(kb_publish_main(args[1:]))
     print(f"Unknown command: {args[0]}\n{USAGE}", file=sys.stderr)
     raise SystemExit(2)
 

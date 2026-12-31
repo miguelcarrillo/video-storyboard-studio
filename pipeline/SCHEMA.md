@@ -93,6 +93,14 @@ Body sections: `## Key Points` (union bullets), `## Related` (valid reciprocal `
 - Body sections: `## When To Use`, `## Procedure` (numbered steps), `## Related Wiki Notes` (`[[wikilinks]]`), optional `## Guardrails` (related Pitfall notes), `## Sources`, and a review/rejection section. Only human `approve`/`reject` changes lifecycle state; active/rejected slugs are excluded from future staging.
 - Cross-tool bridges (`pipeline/bridges.py`) are Markdown bootstrap files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `AGENT_CONTEXT.md`) instructing external tools to read `shared/CONTEXT_INDEX.md`, `domains/<domain>/CONTEXT.md`, and `MEMORY.md` before acting.
 
+## KB publish projection (M5)
+
+`pipeline/kb_publish.py` projects generated atomic wiki notes into the shared KB through an explicit `python -m pipeline kb-publish` run (the hub is never modified or re-rooted):
+
+- Stub: `kb/markdown/03-Resources/auto/<slug>.md` (`type: resource`, `source: eval-storyboard`). Only KB vocabulary frontmatter is emitted: `title`, `type`, `tags`, `created`, `updated`, `source`. Hub-only properties (`kind`, `domain`, `category`, `summary`, `sources`, `storyboards`, `schema_version`, `generated_by`, `updated_at`) are not copied into frontmatter; the summary and `source`/`html`/`processed` pointers are rendered in the body. `domain` becomes a tag next to `generated` and `auto`.
+- Rich artefact: referenced storyboards copy to `kb/library/generated/video-summaries/<stem>.html` with `assets/<stem>/` frames; injected hub-local `#wiki-links` backlinks are stripped from the KB copy.
+- MOCs and non-generated hub notes are skipped. Publishing is idempotent (unchanged files are not rewritten; `created` is preserved) and refuses to overwrite a target stub lacking `source: eval-storyboard` unless `--force` is given.
+
 ## Notes
 
 - Serialization is UTF-8 JSON; key order for normalized items follows `NORMALIZED_ITEM_FIELDS`.

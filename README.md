@@ -53,6 +53,7 @@ The same pipeline also works on **screenshots** (one clean Markdown note per ima
 - **Textual TUI** — optional local terminal UI (`python -m pipeline tui`) over the headless service/events layer: Run tab for video/image/bundle jobs, Jobs queue with progress + active-job cancel, live Events log, Outputs browser, Inbox/Wiki browsers (scan/process inbox, browse notes + preview + open), Context/Skills review tabs (sync/preview CONTEXT.md/MEMORY.md, approve/reject staged skills), and a Settings form mirroring the CLI flags.
 - **Periodic inbox processor + Obsidian-compatible wiki (M3)** — `python -m pipeline inbox` scans `inbox/<domain>/...` (or auto-classifies `inbox/` / `inbox/unclassified/` via `shared/CONTEXT_INDEX.md`), hashes items against an idempotent `state.json` registry, runs the existing video/image/bundle extraction pipelines under hidden provenance logs (`work/_logs/`), writes atomic `domains/<domain>/wiki/<Note Title>.md` notes with valid reciprocal `[[wikilinks]]`, generates `MOC - <tag>.md` Map of Content indexes when a topic tag reaches 5 notes, links wiki notes bidirectionally with companion HTML storyboards (`[Open Visual Storyboard](../storyboards/<stem>.html)` + `#wiki-links` backlinks), and archives completed raw inputs under `processed/`.
 - **Domain context, memory tiers, skills & bridges (M4)** — each domain gets a strictly line-capped hot `CONTEXT.md` (default 240 / max 250 lines), readable `MEMORY.md` + structured `memory.json` separating **Validated Baseline**, **Active Experiments**, and **Ruled-Out Approaches**, recurring procedural patterns drafted as modular staged `SKILL.md` candidates requiring explicit human approval/rejection (never auto-activated), and thin cross-tool bridge templates for OpenCode/AGENTS.md, Claude/CLAUDE.md, Gemini CLI and generic agents.
+- **Explicit KB publishing (M5)** — `python -m pipeline kb-publish` translates generated hub wiki notes into the shared KB: Markdown resource stubs (`type: resource`, `source: eval-storyboard`, KB-only frontmatter) in `markdown/03-Resources/auto/`, and companion HTML storyboards (+ `assets/`) in `library/generated/video-summaries/`. The hub stays local-only and read-only; publishing is explicit, idempotent, and never overwrites foreign stubs without `--force`.
 - **Local preprocessing** — only the synthesis step calls OpenCode; audio extraction, frame filtering, transcription, image hashing, and resizing stay on your machine.
 
 ---
@@ -376,6 +377,40 @@ python -m pipeline context bridge --target claude --domain backend-development -
 
 ---
 
+## Publishing to the KB (M5)
+
+The hub is local-only. The shared KB (`kb/markdown/` git-synced text plane + `kb/library/` reference plane) is a separate destination, and writing into it is an **explicit, person-triggered publish step**:
+
+```powershell
+# Preview what would be published (no writes)
+python -m pipeline kb-publish --kb-root C:\Users\coman\kb --dry-run
+
+# Publish generated wiki notes + companion storyboards into the KB
+python -m pipeline kb-publish --kb-root C:\Users\coman\kb
+
+# Only one domain, or overwrite a foreign stub
+python -m pipeline kb-publish --kb-root C:\Users\coman\kb --domain backend-development
+python -m pipeline kb-publish --kb-root C:\Users\coman\kb --force
+```
+
+`--kb-root` defaults to `$KB_ROOT` or `~/kb`; it must contain both `markdown/` and `library/`.
+
+| Hub output | KB destination |
+|---|---|
+| Generated atomic wiki note (`domains/<domain>/wiki/<Title>.md`) | `markdown/03-Resources/auto/<slug>.md` (`type: resource`) |
+| Companion storyboard (`domains/<domain>/storyboards/<stem>.html`) | `library/generated/video-summaries/<stem>.html` |
+| Storyboard frames (`storyboards/assets/<stem>/...`) | `library/generated/video-summaries/assets/<stem>/...` |
+
+Behavior:
+
+- **Translation boundary** — the hub tree is never modified or re-rooted; only an explicit run reads it. Storyboard `#wiki-links` backlinks to hub-local notes are stripped from the published HTML copy.
+- **KB vocabulary only** — stubs carry `title`, `type: resource`, `tags`, `created`, `updated`, `source: eval-storyboard`. Hub-only properties (`kind`, `domain`, `category`, `summary`, `sources`, `storyboards`, `schema_version`, `generated_by`, `updated_at`) never enter the vault frontmatter. The `domain` becomes a tag (alongside `generated`, `auto`, and the note's tags), and the note summary plus `source`/`html`/`processed` pointers live in the body.
+- **Idempotent snapshots** — unchanged notes/storyboards/assets are not rewritten; `created` is preserved when a note changes and `updated` moves to the publish date. Slugs are content-based (`slugify_title`), with a `<slug>-<domain>` suffix when two domains share a title. Colliding storyboard filenames are similarly renamed with their `assets/` paths rewritten.
+- **Safety** — an existing target stub is only overwritten when it carries `source: eval-storyboard`; otherwise it is reported as a conflict and left alone (exit code 1) unless `--force` is passed. MOCs and non-generated hub notes are skipped. Writes are atomic (`.tmp` + replace) and `--dry-run` touches nothing.
+- **Events** — `--events-jsonl` emits `kb_publish_started`, `kb_note_published` / `kb_note_unchanged` / `kb_note_conflict`, `kb_storyboard_copied` / `kb_storyboard_unchanged` / `kb_storyboard_missing`, and `kb_publish_completed`.
+
+---
+
 ## Long videos and chunking
 
 Long videos can produce hundreds of candidate frames and oversized prompts. Time-window chunking analyzes overlapping segments, caches each window, and stitches a unified storyboard.
@@ -491,7 +526,7 @@ result = run_bundle_job(bundle_req)
 
 ## Tests and CI
 
-The repository includes an offline `unittest` suite covering time-window slicing, chunk cache invalidation, parsing/validation, merging, prompt construction, HTML/Markdown rendering, image metadata/EXIF/pHash dedupe, image extraction caching, two-pass bundle merge/source validation, content-based filename slugging/collision/rename cleanup, service jobs/cancellation, Textual TUI request building/queue/cancel/output/Inbox/Wiki/Context/Skills actions, inbox discovery/state/archive/routing/cancellation, wiki upsert/wikilinks/MOCs/storyboard backlinks, M4 memory CRUD/auto-sync/context line caps, skill staging/approval/rejection, bridge templates, and pipeline orchestration. It needs no ffmpeg, Whisper model, or OpenCode server:
+The repository includes an offline `unittest` suite covering time-window slicing, chunk cache invalidation, parsing/validation, merging, prompt construction, HTML/Markdown rendering, image metadata/EXIF/pHash dedupe, image extraction caching, two-pass bundle merge/source validation, content-based filename slugging/collision/rename cleanup, service jobs/cancellation, Textual TUI request building/queue/cancel/output/Inbox/Wiki/Context/Skills actions, inbox discovery/state/archive/routing/cancellation, wiki upsert/wikilinks/MOCs/storyboard backlinks, M4 memory CRUD/auto-sync/context line caps, skill staging/approval/rejection, bridge templates, M5 KB publish translation/idempotency/conflicts/collisions, and pipeline orchestration. It needs no ffmpeg, Whisper model, or OpenCode server:
 
 ```powershell
 python -m unittest discover -v
@@ -556,7 +591,8 @@ video-storyboard-studio/
 │   ├── context.py + context_cli.py # M4 CONTEXT/MEMORY tiers, line cap, sync, CLI
 │   ├── skills.py              # M4 candidate SKILL.md staging + human approve/reject
 │   ├── bridges.py             # M4 OpenCode/Claude/Gemini/generic bridge templates
-│   ├── tui.py + __main__.py   # Textual TUI (`python -m pipeline tui` / `inbox` / `context`)
+│   ├── kb_publish.py          # M5 explicit KB publish boundary (stubs + storyboards + assets)
+│   ├── tui.py + __main__.py   # Textual TUI (`python -m pipeline tui` / `inbox` / `context` / `kb-publish`)
 │   ├── prompts.py / opencode.py / errors.py
 ├── system-design/             # Design tokens, font, component kit, brand assets
 ├── docs/screenshots/          # README screenshots (synthetic demo storyboard)
@@ -585,7 +621,8 @@ This repository is evolving from a standalone video-to-storyboard generator into
 3. **M2.5 ✅** — Textual TUI v0.1 on top of the headless service/events layer (Run, Jobs/cancel, Events, Outputs, Settings).
 4. **M3 ✅** — Periodic inbox processor + Obsidian-compatible wiki (`state.json`, domain routing, `[[wikilinks]]`, MOC indexes, bidirectional storyboard links, TUI Inbox/Wiki screens).
 5. **M4 ✅** — Domain `CONTEXT.md` / `MEMORY.md` tiers, staged skill drafting with human review/promotion, cross-tool AI context bridges, and TUI Context/Skills review screens.
-6. **Next** — Optional local web UI / richer review workflows over the same headless service/context/skills layer.
+6. **M5 ✅** — Explicit KB publishing: hub wiki notes become KB `type: resource` stubs (`03-Resources/auto/`) and companion HTML storyboards (`library/generated/video-summaries/`), with the hub remaining local-only.
+7. **Next** — Optional local web UI / richer review workflows over the same headless service/context/skills layer.
 
 Full details: [`NEXT_PHASES_PLAN.md`](NEXT_PHASES_PLAN.md).
 
