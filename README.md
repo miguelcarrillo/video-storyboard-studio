@@ -556,7 +556,7 @@ The `prompts/` folder keeps the prompt history on purpose:
 
 - `agent_v1.md` — initial moment extraction.
 - `agent_v2.md` — deduplication, anti-narration, and stronger visual matching.
-- `agent_final.md` — production video storyboard prompt: category constraints, visual-lag inspection, smart card merging, and output schema.
+- `agent_final.md` — production video storyboard prompt: category constraints, visual-lag inspection, smart card merging, completeness/card-detail/sub-point rules, and output schema.
 - `screenshot_final.md` — production screenshot/image note prompt: variable-length `items` list, anti-narration/anti-OCR-dump rules, tags/rationale, and trajectory.
 - `bundle_final.md` — pass-2 bundle prompt: cross-source dedupe/merge, logical ordering, source-ref provenance, and unified guide schema.
 

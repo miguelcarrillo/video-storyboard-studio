@@ -63,6 +63,9 @@ class PromptTests(unittest.TestCase):
         self.assertIn("merge them into one card", text)
         self.assertIn("sub_points", text)
         self.assertIn("seconds = primary/start timestamp", text)
+        self.assertIn("COMPLETENESS & CARD DETAIL", text)
+        self.assertIn("2-4 short bullet strings", text)
+        self.assertIn("Typical 10-minute explanatory videos", text)
 
 
 if __name__ == "__main__":

@@ -48,3 +48,9 @@ RULES:
      "uncertainties": ["string"]
      }
      }
+
+5. COMPLETENESS & CARD DETAIL (STRICT):
+   - Do not collapse multiple distinct concepts, examples, or trade-offs into one broad card. Each distinct beat that adds a new idea, step, comparison, pitfall, or concrete outcome should get its own card or a clear sub-point.
+   - Include `sub_points` on every card that contains two or more concrete supporting details: 2-4 short bullet strings, each a distinct point from the spoken content. Omit sub_points only when the beat truly has a single idea.
+   - Do not omit concrete evidence, examples, numbers, or outcomes (for example: case-study results, pricing models, delivery formats, trade-offs). Skip only promo/intro/outro filler.
+   - Before answering, check the full transcript: every substantive stretch should be represented by a card, and gaps between consecutive cards should be intentional filler only. Typical 10-minute explanatory videos naturally produce about 18-25 cards; never merge different topics just to reduce count.
