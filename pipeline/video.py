@@ -966,7 +966,7 @@ def run_single_shot(
         try:
             raw = invoke_opencode(
                 prompt, run_dir=v_dir, workdir=Path.cwd(), model=model, attach=attach,
-                cancel_event=cancel_event,
+                cancel_event=cancel_event, prompt_name="prompt_current.md",
             )
             (v_dir / f"raw_attempt_{attempt}.txt").write_text(raw, encoding="utf-8")
             parsed = extract_json_object(raw)
@@ -1173,7 +1173,7 @@ def run_chunked(
             try:
                 raw = invoke_opencode(
                     prompt, run_dir=chunks_dir, workdir=Path.cwd(), model=model, attach=attach,
-                    cancel_event=cancel_event,
+                    cancel_event=cancel_event, prompt_name=f"prompt_{label}.md",
                 )
                 (chunks_dir / f"{label}_raw_attempt_{attempt}.txt").write_text(raw, encoding="utf-8")
                 parsed = extract_json_object(raw)

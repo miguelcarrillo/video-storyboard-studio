@@ -251,6 +251,44 @@ class OpenCodeProcessTests(unittest.TestCase):
                 invoke_opencode("prompt", self.tmp / "run", self.workdir, None, None, timeout=0.5)
         self.assertLess(time.monotonic() - started, 10)
 
+    def test_parallel_calls_sharing_run_dir_keep_distinct_prompts(self):
+        exe = self._fake_exe(
+            "import json, sys, time\n"
+            "from pathlib import Path\n"
+            "arg = sys.argv[-1]\n"
+            "prompt_path = Path(arg.split(' in ', 1)[1])\n"
+            "time.sleep(0.3)\n"
+            "print(json.dumps({'prompt': prompt_path.read_text(encoding='utf-8')}), end='')\n"
+        )
+        run_dir = self.tmp / "shared-run"
+        results: dict[int, str] = {}
+        errors_seen: list[BaseException] = []
+        barrier = threading.Barrier(3)
+
+        def worker(index: int) -> None:
+            try:
+                barrier.wait(timeout=5)
+                out = invoke_opencode(f"PROMPT_{index}", run_dir, self.workdir, None, None, timeout=20)
+                results[index] = json.loads(out)["prompt"]
+            except BaseException as exc:  # noqa: BLE001
+                errors_seen.append(exc)
+
+        with mock.patch("pipeline.opencode.shutil.which", return_value=str(exe)):
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(3)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=20)
+
+        self.assertEqual(errors_seen, [])
+        self.assertEqual(results, {i: f"PROMPT_{i}" for i in range(3)})
+        prompt_files = sorted(run_dir.glob("prompt_*.md"))
+        self.assertEqual(len(prompt_files), 3)
+        self.assertEqual(
+            {p.read_text(encoding="utf-8") for p in prompt_files},
+            {f"PROMPT_{i}" for i in range(3)},
+        )
+
     def test_cancel_kills_running_process(self):
         exe = self._fake_exe("import time; time.sleep(30)\n")
         cancel = threading.Event()

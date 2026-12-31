@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -62,13 +63,18 @@ def invoke_opencode(
     *,
     timeout: float | None = None,
     cancel_event: threading.Event | None = None,
+    prompt_name: str | None = None,
 ) -> str:
     exe = shutil.which("opencode")
     if not exe:
         raise FileNotFoundError("Could not find 'opencode' on PATH.")
 
     run_dir.mkdir(parents=True, exist_ok=True)
-    prompt_file = run_dir / "prompt_current.md"
+    # Each invocation must own its prompt file: parallel workers (for example
+    # chunk windows or bundle items) may share a run directory, and OpenCode reads
+    # the file asynchronously via the path embedded in the instruction.
+    file_name = prompt_name or f"prompt_{uuid.uuid4().hex[:12]}.md"
+    prompt_file = run_dir / Path(file_name).name
     prompt_file.write_text(prompt_text, encoding="utf-8")
 
     instruction = f"Read and follow all instructions in {prompt_file.resolve()}"
