@@ -25,6 +25,8 @@ import argparse
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import unicodedata
 from dataclasses import dataclass, field
@@ -71,6 +73,8 @@ class KbPublishRequest:
     domains: list[str] = field(default_factory=list)
     dry_run: bool = False
     force: bool = False
+    reindex: bool = False
+    reindex_timeout: int = 600
     quiet: bool = False
     events_jsonl: bool = False
 
@@ -187,6 +191,62 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_bytes(data)
     tmp.replace(path)
+
+
+def reindex_command(kb_root: Path, vault_dir: Path) -> list[str]:
+    """Return the on-demand reindex command for this host, or [] if unavailable."""
+    kb_root = Path(kb_root)
+    if os.name == "nt":
+        script = kb_root / "agents" / "scripts" / "reindex.ps1"
+        if script.is_file():
+            return ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+    else:
+        script = kb_root / "agents" / "scripts" / "reindex.sh"
+        if script.is_file():
+            return ["bash", str(script)]
+
+    cli = shutil.which("hermes-scout")
+    if not cli:
+        if os.name == "nt":
+            candidate = Path(os.environ.get("APPDATA", "")) / "uv" / "tools" / "hermes-scout" / "Scripts" / "hermes-scout.exe"
+        else:
+            candidate = Path.home() / ".local" / "bin" / "hermes-scout"
+        if candidate.is_file():
+            cli = str(candidate)
+    if cli:
+        return [cli, "index", str(vault_dir)]
+    return []
+
+
+def run_reindex(kb_root: Path, vault_dir: Path, *, timeout: int = 600) -> dict[str, Any]:
+    """Trigger the KB's incremental reindex on demand (no-op if nothing changed)."""
+    command = reindex_command(kb_root, vault_dir)
+    if not command:
+        return {
+            "ran": False,
+            "ok": False,
+            "error": "hermes-scout not found and kb/agents/scripts has no reindex script",
+        }
+    env = dict(os.environ)
+    env["KB_ROOT"] = str(Path(kb_root))
+    try:
+        proc = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=max(1, int(timeout)),
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ran": True, "ok": False, "command": command, "error": str(exc)}
+    return {
+        "ran": True,
+        "ok": proc.returncode == 0,
+        "command": command,
+        "returncode": proc.returncode,
+        "stdout": proc.stdout[-4000:],
+        "stderr": proc.stderr[-4000:],
+    }
 
 
 def _validate_kb_root(request: KbPublishRequest) -> None:
@@ -507,6 +567,7 @@ def publish_kb(
         "storyboards_unchanged": 0,
         "storyboards_missing": missing_storyboards,
         "assets_copied": 0,
+        "reindex": None,
         "errors": [],
     }
 
@@ -672,6 +733,46 @@ def publish_kb(
             **missing,
         )
 
+    if request.reindex:
+        changed = (
+            summary["notes_created"]
+            + summary["notes_updated"]
+            + summary["storyboards_copied"]
+            + summary["assets_copied"]
+        ) > 0
+        if request.dry_run:
+            summary["reindex"] = {"ran": False, "ok": None, "reason": "dry-run"}
+            reporter.event("kb_reindex_skipped", reason="dry-run")
+        elif not changed:
+            summary["reindex"] = {"ran": False, "ok": None, "reason": "no changes"}
+            reporter.event("kb_reindex_skipped", reason="no changes")
+        else:
+            reporter.log(
+                "[kb] Reindexing the vault on demand...",
+                event="kb_reindex_started",
+                kb_root=str(request.kb_path),
+                vault=str(request.markdown_path),
+            )
+            result = run_reindex(request.kb_path, request.markdown_path, timeout=request.reindex_timeout)
+            summary["reindex"] = result
+            if result.get("ok"):
+                reporter.log(
+                    "[kb] Reindex complete.",
+                    event="kb_reindex_completed",
+                    kb_root=str(request.kb_path),
+                    command=result.get("command", []),
+                )
+            else:
+                message = result.get("error") or str(result.get("stderr") or result.get("returncode") or "unknown error").strip()
+                summary["errors"].append({"path": str(request.markdown_path), "error": f"reindex failed: {message}"})
+                reporter.log(
+                    f"[kb] Reindex failed: {message}",
+                    event="kb_reindex_failed",
+                    kb_root=str(request.kb_path),
+                    command=result.get("command", []),
+                    returncode=result.get("returncode"),
+                )
+
     phase = "Planned (dry-run)" if request.dry_run else "Done"
     reporter.log(
         f"[kb] {phase}: {summary['notes_created']} created, "
@@ -702,6 +803,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--domain", action="append", default=[], help="Limit publishing to a hub domain (repeatable).")
     parser.add_argument("--dry-run", action="store_true", help="Show what would be published without writing to the KB.")
     parser.add_argument("--force", action="store_true", help="Overwrite target stubs even when they were not written by eval-storyboard.")
+    parser.add_argument("--reindex", action="store_true", help="After writing changes, trigger the KB's on-demand hermes-scout reindex (kb/agents/scripts/reindex.ps1|sh, else hermes-scout).")
     parser.add_argument("--quiet", action="store_true", help="Suppress human/JSONL stdout output (events still go to callbacks).")
     parser.add_argument("--events-jsonl", action="store_true", help="Emit publish events as JSON lines on stdout instead of human logs.")
     return parser
@@ -715,6 +817,7 @@ def request_from_args(args: argparse.Namespace) -> KbPublishRequest:
         domains=list(args.domain or []),
         dry_run=args.dry_run,
         force=args.force,
+        reindex=args.reindex,
         quiet=args.quiet,
         events_jsonl=args.events_jsonl,
     )

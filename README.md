@@ -388,6 +388,9 @@ python -m pipeline kb-publish --kb-root C:\Users\coman\kb --dry-run
 # Publish generated wiki notes + companion storyboards into the KB
 python -m pipeline kb-publish --kb-root C:\Users\coman\kb
 
+# Publish and trigger the KB's incremental hermes-scout reindex on demand
+python -m pipeline kb-publish --kb-root C:\Users\coman\kb --reindex
+
 # Only one domain, or overwrite a foreign stub
 python -m pipeline kb-publish --kb-root C:\Users\coman\kb --domain backend-development
 python -m pipeline kb-publish --kb-root C:\Users\coman\kb --force
@@ -406,8 +409,9 @@ Behavior:
 - **Translation boundary** — the hub tree is never modified or re-rooted; only an explicit run reads it. Storyboard `#wiki-links` backlinks to hub-local notes are stripped from the published HTML copy.
 - **KB vocabulary only** — stubs carry `title`, `type: resource`, `tags`, `created`, `updated`, `source: eval-storyboard`. Hub-only properties (`kind`, `domain`, `category`, `summary`, `sources`, `storyboards`, `schema_version`, `generated_by`, `updated_at`) never enter the vault frontmatter. The `domain` becomes a tag (alongside `generated`, `auto`, and the note's tags), and the note summary plus `source`/`html`/`processed` pointers live in the body.
 - **Idempotent snapshots** — unchanged notes/storyboards/assets are not rewritten; `created` is preserved when a note changes and `updated` moves to the publish date. Slugs are content-based (`slugify_title`), with a `<slug>-<domain>` suffix when two domains share a title. Colliding storyboard filenames are similarly renamed with their `assets/` paths rewritten.
-- **Safety** — an existing target stub is only overwritten when it carries `source: eval-storyboard`; otherwise it is reported as a conflict and left alone (exit code 1) unless `--force` is passed. MOCs and non-generated hub notes are skipped. Writes are atomic (`.tmp` + replace) and `--dry-run` touches nothing.
-- **Events** — `--events-jsonl` emits `kb_publish_started`, `kb_note_published` / `kb_note_unchanged` / `kb_note_conflict`, `kb_storyboard_copied` / `kb_storyboard_unchanged` / `kb_storyboard_missing`, and `kb_publish_completed`.
+- **Safety** — an existing target stub is only overwritten when it carries `source: eval-storyboard`; otherwise it is reported as a conflict and left alone (exit code 1) unless `--force` is passed. MOCs and non-generated hub notes are skipped. Writes are atomic (`.tmp` + replace) and `--dry-run` touches nothing. The pipeline only writes the working tree; it never commits or pushes (Obsidian Git is the single auto-pusher per desktop).
+- **On-demand reindex** — pass `--reindex` to trigger the KB's incremental `hermes-scout` index right after a publish that changed something (`<kb>/agents/scripts/reindex.ps1`/`reindex.sh` if present, otherwise the `hermes-scout` CLI). With no changes, a dry run, or a reindex failure it reports `kb_reindex_skipped` / `kb_reindex_failed`; the daily `KB-Reindex` task stays as a safety net.
+- **Events** — `--events-jsonl` emits `kb_publish_started`, `kb_note_published` / `kb_note_unchanged` / `kb_note_conflict`, `kb_storyboard_copied` / `kb_storyboard_unchanged` / `kb_storyboard_missing`, `kb_reindex_started` / `kb_reindex_completed` / `kb_reindex_skipped` / `kb_reindex_failed`, and `kb_publish_completed`.
 
 ---
 

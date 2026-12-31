@@ -298,6 +298,65 @@ class KbPublishTests(unittest.TestCase):
         alpha_stub = (self.kb / "markdown" / "03-Resources" / "auto" / "note-alpha.md").read_text(encoding="utf-8")
         self.assertIn("- html: library/generated/video-summaries/demo-alpha.html", alpha_stub)
 
+    def _write_reindex_hook(self, *, fail: bool = False) -> None:
+        scripts = self.kb / "agents" / "scripts"
+        scripts.mkdir(parents=True, exist_ok=True)
+        marker = "reindexed.txt"
+        ps_body = (
+            f"$root = $env:KB_ROOT; if (-not $root) {{ exit 2 }}; "
+            f"Set-Content -Path (Join-Path $root '{marker}') -Value 'ok'; "
+            + ("exit 1" if fail else "exit 0")
+        )
+        (scripts / "reindex.ps1").write_text(ps_body + "\n", encoding="utf-8")
+        sh_body = (
+            "#!/usr/bin/env bash\n"
+            f"printf ok > \"$KB_ROOT/{marker}\"\n"
+            + ("exit 1\n" if fail else "exit 0\n")
+        )
+        (scripts / "reindex.sh").write_text(sh_body, encoding="utf-8")
+
+    def test_reindex_runs_on_demand_after_changes_only(self):
+        self._write_reindex_hook()
+        self.store.upsert_note(
+            "backend-development",
+            title="Fresh Note",
+            summary="Just processed.",
+            updated_at="2026-12-20T10:00:00",
+        )
+        marker = self.kb / "reindexed.txt"
+
+        dry = publish_kb(self._request(dry_run=True, reindex=True), now=datetime(2026, 12, 31))
+        self.assertEqual(dry["reindex"]["reason"], "dry-run")
+        self.assertFalse(marker.exists())
+
+        events = []
+        first = publish_kb(self._request(reindex=True), now=datetime(2026, 12, 31), emit=events.append)
+        self.assertTrue(first["reindex"]["ran"])
+        self.assertTrue(first["reindex"]["ok"])
+        self.assertTrue(marker.is_file())
+        names = [event["event"] for event in events]
+        self.assertIn("kb_reindex_started", names)
+        self.assertIn("kb_reindex_completed", names)
+
+        second = publish_kb(self._request(reindex=True), now=datetime(2026, 12, 31))
+        self.assertEqual(second["reindex"]["reason"], "no changes")
+        self.assertFalse(second["reindex"]["ran"])
+
+    def test_reindex_failure_is_reported_as_error(self):
+        self._write_reindex_hook(fail=True)
+        self.store.upsert_note(
+            "backend-development",
+            title="Fresh Note",
+            summary="Just processed.",
+            updated_at="2026-12-20T10:00:00",
+        )
+        events = []
+        summary = publish_kb(self._request(reindex=True), now=datetime(2026, 12, 31), emit=events.append)
+        self.assertEqual(summary["notes_created"], 1)
+        self.assertFalse(summary["reindex"]["ok"])
+        self.assertTrue(summary["errors"])
+        self.assertTrue(any(event["event"] == "kb_reindex_failed" for event in events))
+
     def test_invalid_kb_root_is_refused(self):
         with self.assertRaises(ValueError):
             publish_kb(KbPublishRequest(root=self.hub, kb_root=self.tmp / "nowhere"))
@@ -336,6 +395,7 @@ class KbPublishCliTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("--kb-root", r.stdout)
         self.assertIn("--dry-run", r.stdout)
+        self.assertIn("--reindex", r.stdout)
 
     def test_cli_dry_run_and_actual_publish(self):
         tmp = Path(tempfile.mkdtemp(prefix="sb_test_kb_publish_cli_"))
