@@ -387,22 +387,27 @@ Research, essays and outlines.
         self.assertIn("assets/demo/frame_0000_0010s.jpg", html_text)
         self.assertTrue((domain_dir / "storyboards" / "assets" / "demo" / "frame_0000_0010s.jpg").is_file())
         self.assertIn('id="wiki-links"', html_text)
-        self.assertIn("../wiki/Dependency%20Injection.md", html_text)
+        self.assertIn("../wiki/Demo%20Video.md", html_text)
         self.assertIn("Demo Video", html_text)
 
-        note_path = domain_dir / "wiki" / "Dependency Injection.md"
+        note_path = domain_dir / "wiki" / "Demo Video.md"
         self.assertTrue(note_path.is_file())
+        self.assertEqual(list((domain_dir / "wiki").glob("*.md")), [note_path])
         note_text = note_path.read_text(encoding="utf-8")
         self.assertIn("[Open Visual Storyboard](../storyboards/demo.html)", note_text)
+        self.assertIn("## Dependency Injection", note_text)
+        self.assertIn("*Concept · 00:10 · #1 / 1*", note_text)
+        self.assertIn("Inject dependencies.", note_text)
+        self.assertIn("- Use Depends", note_text)
         note = parse_wiki_note(note_path)
+        self.assertEqual(note["kind"], "storyboard_note")
         self.assertEqual(note["storyboards"], ["demo.html"])
         self.assertEqual(note["sources"], ["processed/backend-development/demo.mp4"])
-        self.assertEqual(note["tags"], ["fastapi"])
 
         state = inbox.load_state(root / "state.json")
         entry = {e["source_path"]: e for e in state["items"].values()}["backend-development/demo.mp4"]
         self.assertEqual(entry["storyboard"], "domains/backend-development/storyboards/demo.html")
-        self.assertEqual(entry["wiki_notes"], ["Dependency Injection"])
+        self.assertEqual(entry["wiki_notes"], ["Demo Video"])
         self.assertTrue((root / entry["run_log"]).parent.joinpath("trajectory.json").is_file())
         self.assertTrue((root / "processed" / "backend-development" / "demo.mp4").is_file())
 

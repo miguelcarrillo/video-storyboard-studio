@@ -59,6 +59,7 @@ from pipeline.config import (
 from pipeline.errors import FatalError, PipelineCancelled, check_cancelled
 from pipeline.events import EventCallback, Reporter, now_iso
 from pipeline.images import IMAGE_EXTS, make_image_record, process_image_file
+from pipeline.render_md import render_storyboard_markdown
 from pipeline.schema import SUPPORTED_LANGUAGES, normalized_item_from_moment
 from pipeline.video import VIDEO_EXTS, process_video, render_storyboard_html
 from pipeline.workspace import inbox_logs_dir
@@ -1118,25 +1119,17 @@ def _process_inbox(
                     storyboard_files = []
 
                 note_records: list[dict[str, Any]] = []
-                for extracted_item in extraction.get("items") or []:
-                    if not isinstance(extracted_item, dict):
-                        continue
-                    title = str(extracted_item.get("title") or "").strip()
-                    if not title:
-                        continue
-                    summary_text = str(extracted_item.get("summary") or "").strip()
-                    category = str(extracted_item.get("category") or "Concept")
-                    key_points = extracted_item.get("sub_points") or []
-                    tags = extracted_item.get("tags") or []
-                    source_label = _note_source_label(item, extracted_item, processed_label)
-                    note = wiki.upsert_note(
+                if extraction["kind"] == "video":
+                    storyboard_dict = extraction.get("storyboard") if isinstance(extraction.get("storyboard"), dict) else {}
+                    title = str(storyboard_dict.get("video_title") or extraction.get("title") or Path(item["path"]).stem).strip()
+                    body_markdown = render_storyboard_markdown(storyboard_dict, output_language=request.output_language)
+                    note = wiki.upsert_storyboard_note(
                         domain,
                         title=title,
-                        summary=summary_text,
-                        category=category,
-                        key_points=key_points,
-                        tags=tags,
-                        sources=[source_label],
+                        body=body_markdown,
+                        summary=str(storyboard_dict.get("overall_summary") or ""),
+                        category="Concept",
+                        sources=[processed_label],
                         storyboards=storyboard_files,
                     )
                     note_records.append(note)
@@ -1144,7 +1137,7 @@ def _process_inbox(
                     summary["wiki_notes"] += 1
                     run_record["wiki_notes"].append(note["title"])
                     reporter.log(
-                        f"[wiki] {note['action']} note '{note['title']}' in {domain}",
+                        f"[wiki] {note['action']} storyboard note '{note['title']}' in {domain}",
                         event="wiki_note_written",
                         item=item["key"],
                         domain=domain,
@@ -1152,6 +1145,41 @@ def _process_inbox(
                         action=note["action"],
                         path=_display_path(Path(note["path"]), request.root),
                     )
+                else:
+                    for extracted_item in extraction.get("items") or []:
+                        if not isinstance(extracted_item, dict):
+                            continue
+                        title = str(extracted_item.get("title") or "").strip()
+                        if not title:
+                            continue
+                        summary_text = str(extracted_item.get("summary") or "").strip()
+                        category = str(extracted_item.get("category") or "Concept")
+                        key_points = extracted_item.get("sub_points") or []
+                        tags = extracted_item.get("tags") or []
+                        source_label = _note_source_label(item, extracted_item, processed_label)
+                        note = wiki.upsert_note(
+                            domain,
+                            title=title,
+                            summary=summary_text,
+                            category=category,
+                            key_points=key_points,
+                            tags=tags,
+                            sources=[source_label],
+                            storyboards=storyboard_files,
+                        )
+                        note_records.append(note)
+                        touched_domains.add(domain)
+                        summary["wiki_notes"] += 1
+                        run_record["wiki_notes"].append(note["title"])
+                        reporter.log(
+                            f"[wiki] {note['action']} note '{note['title']}' in {domain}",
+                            event="wiki_note_written",
+                            item=item["key"],
+                            domain=domain,
+                            title=note["title"],
+                            action=note["action"],
+                            path=_display_path(Path(note["path"]), request.root),
+                        )
 
                 if extraction["kind"] == "video":
                     storyboard_path, _ = write_domain_storyboard(request, domain, extraction, note_records)

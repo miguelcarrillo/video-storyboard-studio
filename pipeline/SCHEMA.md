@@ -68,6 +68,8 @@ Inbox processing maps normalized video moments, image-note items and bundle item
 
 Body sections: `## Key Points` (union bullets), `## Related` (valid reciprocal `[[Note Title]]` links within the same domain), `## Sources` (storyboard links + source labels). MOC notes use `kind: moc`, `topic`, `tags: [moc, <tag>]` and list member notes; they are excluded from note counts and linking. Companion HTML storyboards contain an idempotent `<section id="wiki-links">` backlink block pointing to `../wiki/<note-file>`.
 
+**Video storyboards are one note per video, not one per moment.** A video produces a single generated note with `kind: storyboard_note` under `domains/<domain>/wiki/<Video Title>.md`, whose body mirrors the HTML storyboard text without images: `# <video title>` followed by one `## <card title>` section per moment with its localized category, timestamp, index, summary and sub-points. Its hub frontmatter uses the same wiki fields (`title`, `kind`, `domain`, `category`, `tags`, `summary`, `sources`, `storyboards`, `schema_version`, `generated_by`, `updated_at`). `kb-publish` emits this as one KB resource markdown (`03-Resources/auto/<title-slug>.md`) with the full card body plus the `source`/`html`/`processed` pointers; image/bundle atomic notes keep one note per extracted item. The hub note's `## Sources` storyboard link is hub-local and is stripped from the KB stub.
+
 ## Domain memory/context/skill contracts (M4)
 
 ### `memory.json` (`pipeline/context.py`)

@@ -39,6 +39,7 @@ from pipeline.events import EventCallback, Reporter
 from pipeline.naming import slugify_title
 from pipeline.wiki import (
     MOC_NOTE_KIND,
+    STORYBOARD_NOTE_KIND,
     WIKI_NOTE_KIND,
     normalize_domain,
     parse_frontmatter,
@@ -444,10 +445,22 @@ def render_kb_stub(
         f"source: {KB_SOURCE}",
         "---",
     ]
-    lines: list[str] = ["", f"# {title}", ""]
-    summary = str(note.get("summary") or "").strip()
-    if summary:
-        lines.extend([summary, ""])
+    lines: list[str] = [""]
+    storyboard_body = str(note.get("body") or "").strip()
+    storyboard_body_used = False
+    if note.get("kind") == STORYBOARD_NOTE_KIND and storyboard_body:
+        # Drop the hub-local storyboard link section; KB pointers are added below.
+        marker = "\n## Sources\n"
+        if marker in storyboard_body:
+            storyboard_body = storyboard_body.split(marker, 1)[0].rstrip()
+        lines.extend(storyboard_body.splitlines())
+        lines.append("")
+        storyboard_body_used = True
+    else:
+        lines.extend([f"# {title}", ""])
+        summary = str(note.get("summary") or "").strip()
+        if summary:
+            lines.extend([summary, ""])
     pointers: list[str] = []
     for raw_source in note.get("sources") or []:
         source = _clean_source_label(raw_source)
@@ -456,6 +469,8 @@ def render_kb_stub(
     for target in storyboard_targets:
         pointers.append(f"- html: {GENERATED_SUBDIR.as_posix()}/{target}")
     pointers.append(f"- processed: {processed}")
+    if storyboard_body_used:
+        lines.extend(["---", ""])
     lines.extend(pointers)
     return "\n".join(frontmatter + lines).rstrip() + "\n"
 
@@ -529,7 +544,7 @@ def publish_kb(
         if record.get("kind") == MOC_NOTE_KIND:
             skipped += int(selected)
             continue
-        if not record.get("generated") or record.get("kind") != WIKI_NOTE_KIND:
+        if not record.get("generated") or record.get("kind") not in (WIKI_NOTE_KIND, STORYBOARD_NOTE_KIND):
             skipped += int(selected)
             continue
         all_publishable.append(record)

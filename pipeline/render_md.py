@@ -130,6 +130,52 @@ CATEGORY_LABELS = {
 SOURCES_LABEL = {"en": "Sources", "es": "Fuentes"}
 
 
+def _clean_storyboard_text(value: object) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def render_storyboard_markdown(
+    storyboard: dict[str, Any],
+    *,
+    output_language: str = "en",
+) -> str:
+    """Render the storyboard cards as one Markdown document (HTML text minus images).
+
+    The body mirrors the HTML storyboard: page title, then one `##` section per
+    card with its localized category, timestamp, index, summary and sub-points.
+    Image/frame references and selection rationales are omitted.
+    """
+    language = output_language if output_language in CATEGORY_LABELS else "en"
+    labels = CATEGORY_LABELS[language]
+    title = _clean_storyboard_text(storyboard.get("video_title")) or "Storyboard"
+    raw_moments = storyboard.get("moments")
+    moments = [m for m in raw_moments if isinstance(m, dict)] if isinstance(raw_moments, list) else []
+    total = len(moments)
+    lines: list[str] = [f"# {title}", ""]
+    for idx, moment in enumerate(moments, start=1):
+        card_title = _clean_storyboard_text(moment.get("title")) or "Untitled"
+        timestamp = _clean_storyboard_text(moment.get("timestamp"))
+        category_raw = _clean_storyboard_text(moment.get("category")) or "Concept"
+        category = labels.get(category_raw, category_raw)
+        meta = [category]
+        if timestamp:
+            meta.append(timestamp)
+        if total:
+            meta.append(f"#{idx} / {total}")
+        lines.extend([f"## {card_title}", "", "*" + " · ".join(meta) + "*", ""])
+        speech = _clean_storyboard_text(moment.get("speech_summary"))
+        raw_points = moment.get("sub_points") or []
+        if not isinstance(raw_points, list):
+            raw_points = [raw_points]
+        points = [str(point).strip() for point in raw_points if str(point).strip()]
+        if speech and not (points and speech == " ".join(points)):
+            lines.extend([speech, ""])
+        if points:
+            lines.extend(f"- {point}" for point in points)
+            lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def render_bundle_markdown(
     bundle: dict[str, Any],
     *,

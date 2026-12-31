@@ -27,6 +27,7 @@ from pipeline.render_md import render_frontmatter
 
 WIKI_SCHEMA_VERSION = 1
 WIKI_NOTE_KIND = "wiki_note"
+STORYBOARD_NOTE_KIND = "storyboard_note"
 MOC_NOTE_KIND = "moc"
 MOC_MIN_NOTES = 5
 MAX_RELATED_NOTES = 5
@@ -264,6 +265,7 @@ def parse_wiki_note(path: Path) -> dict[str, Any] | None:
         "filename": path.name,
         "link_target": path.stem,
         "kind": kind,
+        "body": body.strip(),
         "category": category,
         "summary": summary,
         "key_points": points,
@@ -338,6 +340,34 @@ def render_wiki_note(
         lines.append("")
     body = "\n".join(lines).rstrip() + "\n"
     return render_frontmatter(fields) + body
+
+
+def render_storyboard_note(note: dict[str, Any], body: str) -> str:
+    """Render a generated per-video storyboard note (frontmatter + card body)."""
+    title = safe_note_title(str(note.get("title") or "Untitled Note"))
+    fields: dict[str, Any] = {
+        "title": title,
+        "kind": STORYBOARD_NOTE_KIND,
+        "domain": _clean_text(note.get("domain")),
+        "category": _clean_text(note.get("category")) or "Concept",
+        "tags": _as_list(note.get("tags")),
+        "summary": _clean_text(note.get("summary")),
+        "sources": _as_list(note.get("sources")),
+        "storyboards": _as_list(note.get("storyboards")),
+        "schema_version": WIKI_SCHEMA_VERSION,
+        "generated_by": GENERATED_BY,
+        "updated_at": _clean_text(note.get("updated_at")) or _now_iso(),
+    }
+    body_text = body.strip()
+    if not body_text:
+        body_text = f"# {title}"
+    storyboard_links = _as_list(note.get("storyboards"))
+    if storyboard_links:
+        body_text = body_text.rstrip() + "\n\n## Sources\n\n" + "\n".join(
+            f"- [Open Visual Storyboard]({_storyboard_link(storyboard)})"
+            for storyboard in storyboard_links
+        )
+    return render_frontmatter(fields) + body_text.rstrip() + "\n"
 
 
 def render_moc_note(
@@ -571,6 +601,75 @@ class WikiStore:
         record["changed"] = changed
         return record
 
+    def upsert_storyboard_note(
+        self,
+        domain: str,
+        *,
+        title: str,
+        body: str,
+        summary: str = "",
+        category: str = "Concept",
+        tags: Iterable[object] | None = None,
+        sources: Iterable[object] | None = None,
+        storyboards: Iterable[object] | None = None,
+        updated_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Create or update one generated note per video storyboard."""
+        domain_name = normalize_domain(domain)
+        self.ensure_domain(domain_name)
+        new_title = safe_note_title(title)
+        new_summary = _clean_text(summary)
+        new_category = _clean_text(category) or "Concept"
+        new_tags = _unique_strings(tags or [])
+        new_sources = _unique_strings(sources or [])
+        new_storyboards = _unique_strings(storyboards or [])
+
+        existing = self.find_note_by_title(domain_name, new_title)
+        if existing is not None and existing.get("generated") and existing.get("kind") == STORYBOARD_NOTE_KIND:
+            note = dict(existing)
+            action = "updated"
+            note["title"] = existing["title"]
+            if new_summary:
+                note["summary"] = new_summary
+            note["category"] = new_category
+            note["tags"] = _unique_strings([*(existing.get("tags") or []), *new_tags])
+            note["sources"] = _unique_strings([*(existing.get("sources") or []), *new_sources])
+            note["storyboards"] = _unique_strings([*(existing.get("storyboards") or []), *new_storyboards])
+            note["domain"] = domain_name
+            note["updated_at"] = updated_at or _now_iso()
+            path = Path(existing["path"])
+        else:
+            action = "created"
+            allocated_title, path = self._allocate_title_and_path(domain_name, new_title)
+            note = {
+                "title": allocated_title,
+                "summary": new_summary,
+                "category": new_category,
+                "tags": new_tags,
+                "sources": new_sources,
+                "storyboards": new_storyboards,
+                "domain": domain_name,
+                "updated_at": updated_at or _now_iso(),
+            }
+        note["path"] = path
+        note["filename"] = path.name
+        note["link_target"] = path.stem
+        note["kind"] = STORYBOARD_NOTE_KIND
+        markdown = render_storyboard_note(note, body)
+        old_text = ""
+        if path.exists():
+            try:
+                old_text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                old_text = ""
+        changed = old_text != markdown
+        if changed:
+            _write_text_atomic(path, markdown)
+        record = parse_wiki_note(path) or note
+        record["action"] = action if changed else "unchanged"
+        record["changed"] = changed
+        return record
+
     def rebuild_links(self, domain: str) -> dict[str, Any]:
         """Recompute valid reciprocal [[wikilinks]] among notes in one domain."""
         domain_name = normalize_domain(domain)
@@ -775,6 +874,7 @@ __all__ = [
     "MAX_RELATED_NOTES",
     "MOC_MIN_NOTES",
     "MOC_NOTE_KIND",
+    "STORYBOARD_NOTE_KIND",
     "WIKI_NOTE_KIND",
     "WIKI_SCHEMA_VERSION",
     "WikiStore",
@@ -785,6 +885,7 @@ __all__ = [
     "parse_frontmatter",
     "parse_wiki_note",
     "render_moc_note",
+    "render_storyboard_note",
     "render_wiki_note",
     "safe_note_title",
 ]

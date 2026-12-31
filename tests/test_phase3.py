@@ -13,12 +13,14 @@ from PIL import Image, ImageDraw
 
 import pipeline.bundle as bundle
 import pipeline.images as images
+import pipeline.kb_publish as kb_publish
 import pipeline.video as video
 from pipeline import config as config_module
 from pipeline import context, errors, inbox, naming, parallel, schema, service, workspace
 from pipeline.cli import build_parser as cli_parser, config_from_args
 from pipeline.events import EVENT_NAMES
 from pipeline.opencode import extract_json_object, invoke_opencode
+from pipeline.render_md import render_storyboard_markdown
 from pipeline.wiki import WikiStore
 
 
@@ -547,6 +549,121 @@ class WorkspaceAndStateTests(unittest.TestCase):
         summary = inbox.process_inbox(request)
         self.assertEqual(summary["processed"], 0)
         self.assertFalse(lock.exists())
+
+
+class StoryboardMarkdownTests(unittest.TestCase):
+    def _storyboard(self) -> dict:
+        return {
+            "video_title": "Demo Video",
+            "overall_summary": "Overall overview that is not rendered in HTML.",
+            "moments": [
+                {
+                    "timestamp": "00:40–01:02",
+                    "seconds": 40.0,
+                    "category": "Pitfall",
+                    "title": "Product sprawl versus single-product focus",
+                    "speech_summary": "Selling dozens of products dilutes focus.",
+                    "sub_points": ["Spreading effort dilutes focus", "Concentrate on one offer"],
+                    "frame_file": "frame_0044_0060s.jpg",
+                },
+                {
+                    "timestamp": "01:57–02:19",
+                    "seconds": 117.0,
+                    "category": "Definition",
+                    "title": "Ebooks solve one problem",
+                    "speech_summary": "Short PDFs solve one problem.",
+                    "sub_points": [],
+                    "frame_file": None,
+                },
+            ],
+        }
+
+    def test_storyboard_markdown_mirrors_html_text_without_images(self):
+        md = render_storyboard_markdown(self._storyboard(), output_language="en")
+        self.assertTrue(md.startswith("# Demo Video\n"))
+        self.assertIn("## Product sprawl versus single-product focus", md)
+        self.assertIn("*Pitfall · 00:40–01:02 · #1 / 2*", md)
+        self.assertIn("Selling dozens of products dilutes focus.", md)
+        self.assertIn("- Spreading effort dilutes focus", md)
+        self.assertIn("- Concentrate on one offer", md)
+        self.assertIn("## Ebooks solve one problem", md)
+        self.assertIn("*Definition · 01:57–02:19 · #2 / 2*", md)
+        self.assertNotIn("frame_", md)
+        self.assertNotIn("![]", md)
+        self.assertNotIn("Overall overview", md)
+
+    def test_storyboard_markdown_localizes_categories(self):
+        md = render_storyboard_markdown(self._storyboard(), output_language="es")
+        self.assertIn("*Error común · 00:40–01:02 · #1 / 2*", md)
+        self.assertIn("*Definición · 01:57–02:19 · #2 / 2*", md)
+
+    def test_wiki_storyboard_note_is_single_and_publishes_one_stub(self):
+        tmp = Path(tempfile.mkdtemp(prefix="sb_test_storyboard_note_"))
+        try:
+            hub = tmp / "hub"
+            kb = tmp / "kb"
+            (kb / "markdown" / "03-Resources" / "auto").mkdir(parents=True)
+            (kb / "library" / "generated" / "video-summaries").mkdir(parents=True)
+            store = WikiStore(hub / "domains")
+            storyboard = self._storyboard()
+            body = render_storyboard_markdown(storyboard)
+            note = store.upsert_storyboard_note(
+                "backend-development",
+                title="Demo Video",
+                body=body,
+                summary="Overview.",
+                sources=["videos/demo.mp4"],
+                storyboards=["demo.html"],
+                updated_at="2026-12-31T10:00:00",
+            )
+            self.assertEqual(note["kind"], "storyboard_note")
+            self.assertEqual(note["action"], "created")
+            storyboards_dir = hub / "domains" / "backend-development" / "storyboards"
+            storyboards_dir.mkdir(parents=True, exist_ok=True)
+            (storyboards_dir / "demo.html").write_text("<html><body>demo</body></html>", encoding="utf-8")
+
+            summary = kb_publish.publish_kb(
+                kb_publish.KbPublishRequest(root=hub, kb_root=kb),
+                now=__import__("datetime").datetime(2026, 12, 31),
+            )
+            self.assertEqual(summary["notes_created"], 1)
+            auto_dir = kb / "markdown" / "03-Resources" / "auto"
+            stubs = sorted(auto_dir.glob("*.md"))
+            self.assertEqual([p.name for p in stubs], ["demo-video.md"])
+            text = stubs[0].read_text(encoding="utf-8")
+            self.assertIn("type: resource", text)
+            self.assertIn("source: eval-storyboard", text)
+            self.assertIn("# Demo Video", text)
+            self.assertIn("## Product sprawl versus single-product focus", text)
+            self.assertIn("*Pitfall · 00:40–01:02 · #1 / 2*", text)
+            self.assertIn("Selling dozens of products dilutes focus.", text)
+            self.assertIn("- Spreading effort dilutes focus", text)
+            self.assertNotIn("../storyboards/", text)
+            self.assertNotIn("frame_", text)
+            self.assertIn("- html: library/generated/video-summaries/demo.html", text)
+            self.assertIn("- source: videos/demo.mp4", text)
+
+            # Updating the same video keeps one hub note and one KB stub.
+            updated = store.upsert_storyboard_note(
+                "backend-development",
+                title="Demo Video",
+                body=render_storyboard_markdown({**storyboard, "moments": storyboard["moments"][:1]}),
+                summary="Overview v2.",
+                sources=["videos/demo.mp4"],
+                storyboards=["demo.html"],
+                updated_at="2026-12-31T11:00:00",
+            )
+            self.assertEqual(updated["action"], "updated")
+            self.assertEqual(len(list((hub / "domains" / "backend-development" / "wiki").glob("*.md"))), 1)
+            summary2 = kb_publish.publish_kb(
+                kb_publish.KbPublishRequest(root=hub, kb_root=kb),
+                now=__import__("datetime").datetime(2026, 12, 31),
+            )
+            self.assertEqual(summary2["notes_updated"], 1)
+            self.assertEqual([p.name for p in sorted(auto_dir.glob("*.md"))], ["demo-video.md"])
+            self.assertNotIn("## Ebooks solve one problem", stubs[0].read_text(encoding="utf-8"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class PerformanceTests(unittest.TestCase):
